@@ -1,6 +1,8 @@
 // Pure text/timing helpers for the AI 자막·NG tab. No DOM access; unit-tested in tests/test_logic.mjs.
+import { stripEm, capChars, balanceEm } from './emtext.js';
+export { capChars };
 
-const PUNCT_RE = /[\s.,!?…~"'“”‘’()\[\]{}<>:;·\-–—]/g;
+const PUNCT_RE = /[\s.,!?…~"'“”‘’()\[\]{}<>:;·\-–—*]/g; // '*' = emphasis markup (emtext.js), never part of a word
 export function normKo(s) { return String(s || '').replace(PUNCT_RE, ''); }
 
 export function levenshtein(a, b) {
@@ -53,6 +55,8 @@ const CONJ_RE = /^(그리고|그래서|그런데|근데|그러면|그럼|하지�
 const POLITE_END_RE = /(니다|[아어에여]요|죠|네요|군요|거든요|데요|고요|구요|세요)[.?!~]*$/;
 // dependent nouns can't start a line: "작은 | 것을", "느껴질 | 때가", "할 | 수가"
 const DEP_NOUN_RE = /^(것|거|수|때|줄|적|뿐|듯|만큼|데|건|걸|게)(이|을|를|은|는|가|도|에|야|만|에는|이나|이에요|예요|에요|입니다|이죠|죠|요)?[.,?!]*$/;
+export const LONE_PARTICLE_RE = /^(은|는|을|를|의|에|에서|에게|에는|에도|한테|께|께서|으로|으로는|로는|처럼|까지|부터|보다|이랑|랑|요|이에요|예요|입니다|이죠|이다)$/;
+export const UNIT_RE = /^(개|명|원|만|억|천|백|번|번째|가지|살|분|초|시간|일|주|달|개월|월|년|층|배|퍼센트|위|등|회|장|권|대|키로|킬로|km|kg|cm|mm|g|m|%)/;
 const MODIFIER_RE = /^(이|그|저|이런|그런|저런|요런|어떤|무슨|한|두|세|네|몇|그냥|좀|더|덜|아주|정말|진짜|너무|매우|제일|가장|꽤|안|못|잘|다|모든|각|여러|새|헌|첫)$/;
 export function breakScore(w, next) {
   const t = String(w.text || '').trim(); let s = 0;
@@ -71,50 +75,71 @@ export function breakScore(w, next) {
   if (CONJ_RE.test(normKo(t))) s -= 5;                          // "그리고 |" — a conjunction opens the next line
   else if (next && CONJ_RE.test(normKo(String(next.text || '').trim()))) s += 2;
   if (/(는|은|ㄴ|던|던가|한|할|될|된)$/.test(normKo(t)) && !PARTICLE_RE.test(t) && !ENDING_RE.test(t)) s -= 1; // likely "…하는 | 사람"
+  if (next) {
+    const nt = normKo(String(next.text || ''));
+    if (LONE_PARTICLE_RE.test(nt)) s -= 10;                       // "사과 | 를" — a particle belongs to its word
+    if (/\d$/.test(normKo(t)) && UNIT_RE.test(nt)) s -= 8;         // "10 | 만 원", "3 | 개"
+    if (/지$/.test(normKo(t)) && /^(마|말|않|못|안)/.test(nt)) s -= 8;  // "하지 | 마세요", "되지 | 않아요"
+    else if (/(어|아|여|해|워|와|고|게|려|러)$/.test(normKo(t)) && /^(주|줘|줬|드리|드릴|드려|드렸|보|봐|봤|볼|있|없|싶|버리|버려|버렸|놓|놨|두|둬|계시|계세)/.test(nt)) s -= 6; // "알려 | 드릴게요", "하고 | 있어요"
+    else if (/(ㄹ|을|를|할|될|볼|갈|올|줄|살|알|쓸|먹을|만들)$/.test(normKo(t)) && /^(수|줄|때|것|거|뻔|리)/.test(nt)) s -= 6;
+  }
   return s;
 }
 const joinWords = ws => ws.reduce((acc, w) => acc + (acc && needsSpace(acc, w.text.trim()) ? ' ' : '') + w.text.trim(), '');
-// Caption length the way Netflix's Korean subtitle guide counts it: a Hangul/CJK character is 1, Latin letters, digits,
-// spaces and punctuation are 0.5 ("5A 스틱" = 3.5). That guide allows 16 per line and 12 per second of display.
-export const CAPTION_CHARS = 16;
-export const CAPTION_CPS = 12;
+// Caption rules (Korean YouTube practice): one line of 12–16 characters counting spaces, on screen 1.2–2 s (3 s at most),
+// one message per caption (a sentence ending closes the caption), never cut between a word and its particle or after a
+// modifier, start exactly when the voice starts, and stay long enough to be read.
+export const CAPTION_CHARS = 16;      // max characters per caption, spaces included
+export const CAPTION_MIN_CHARS = 12;  // a caption shorter than this is fine only at a sentence end or before a pause
+export const CAPTION_CPS = 10;        // reading speed (characters per second, spaces included)
+export const CAPTION_MIN_DUR = 1.2, CAPTION_TARGET_DUR = 2, CAPTION_MAX_DUR = 3;
+// Older width rule (Netflix: Hangul 1, Latin/space 0.5), still used to size text on screen
 const WIDE_RE = /[ᄀ-ᇿ㄰-㆏가-힯぀-ヿ一-鿿＀-￯]/;
-export function captionWidth(text) { let n = 0; for (const ch of String(text || '')) n += WIDE_RE.test(ch) ? 1 : 0.5; return n; }
+export function captionWidth(text) { let n = 0; for (const ch of stripEm(text)) n += WIDE_RE.test(ch) ? 1 : 0.5; return n; }
+const SENT_DONE_RE = /[.?!…]$/;
 export function buildCaptionLines(words, opts = {}) {
-  const maxChars = opts.maxChars ?? CAPTION_CHARS, maxDur = opts.maxDur ?? 6, maxGap = opts.maxGap ?? 0.9, target = opts.target ?? Math.round(maxChars * 0.7);
-  const ws = words.filter(w => String(w.text || '').trim()); const n = ws.length; if (!n) return [];
+  const maxChars = opts.maxChars ?? CAPTION_CHARS, minChars = opts.minChars ?? Math.min(CAPTION_MIN_CHARS, Math.round(maxChars * 0.75));
+  const maxDur = opts.maxDur ?? CAPTION_MAX_DUR, targetDur = opts.targetDur ?? CAPTION_TARGET_DUR, maxGap = opts.maxGap ?? 0.9;
+  const target = opts.target ?? Math.round((minChars + maxChars) / 2);
+  const ws = words.filter(w => normKo(w.text)); const n = ws.length; if (!n) return [];
   const score = ws.map((w, i) => breakScore(w, ws[i + 1]));
+  const len = ws.map(w => capChars(w.text.trim()));
   // best[i] = lowest cost to lay out words[0..i) ; line = words[j..i)
   const best = new Float64Array(n + 1).fill(Infinity), from = new Int32Array(n + 1); best[0] = 0;
   for (let i = 1; i <= n; i++) {
     let chars = 0;
     for (let j = i - 1; j >= 0; j--) {
-      chars += captionWidth(normKo(ws[j].text)) + (j < i - 1 ? 0.5 : 0);
-      const dur = ws[i - 1].e - ws[j].s;
-      if (j < i - 1 && ws[j + 1].s - ws[j].e > maxGap) break; // a long pause always ends a line
-      if (j < i - 1 && (chars > maxChars * 1.25 || dur > maxDur * 1.6)) break; // a caption is one line, it has to fit
+      chars += len[j] + (j < i - 1 ? 1 : 0);
+      const dur = ws[i - 1].e - ws[j].s; const single = j === i - 1;
+      if (!single && ws[j + 1].s - ws[j].e > maxGap) break;                        // a long pause always ends a caption
+      if (!single && (chars > maxChars + 4 || dur > maxDur * 1.5)) break;           // one line, readable: it has to fit
       let c = best[j];
-      c += Math.pow(Math.max(0, chars - maxChars), 2) * 2 + Math.max(0, dur - maxDur) * 4; // too long
-      c += 1 + Math.abs(chars - target) * 0.05;                                                // fewer, fuller lines
-      // stray scraps ("합니다" alone) flicker by; a short sentence on its own is less bad than a cut-off word group
-      if (chars < maxChars * 0.4) { const ended = /[.?!…]$/.test(ws[i - 1].text.trim()); c += chars < maxChars * 0.25 ? (ended ? 2.5 : 5) : (ended ? 1 : 2.5); }
-      for (let k = j; k < i - 1; k++) if (score[k] >= 5) c += 5; // a sentence ending inside the line
-      if (i < n) c -= score[i - 1];                                                            // a good place to break
+      if (chars > maxChars) c += Math.pow(chars - maxChars, 2) * 3;                 // too long for one line
+      if (dur > maxDur) c += (dur - maxDur) * 10; else if (dur > targetDur) c += (dur - targetDur) * 1.5;
+      c += 1 + Math.abs(chars - target) * 0.08;                                     // fewer, fuller captions
+      const last = ws[i - 1], next = ws[i]; const pauseAfter = next ? next.s - last.e : 1;
+      const ended = SENT_DONE_RE.test(last.text.trim()) || score[i - 1] >= 5 || pauseAfter >= 0.5 || i === n;
+      // short scraps flicker by; a short sentence on its own is fine (one message per caption)
+      if (chars < minChars) c += (minChars - chars) * (ended ? 0.15 : 0.6) + (chars <= 4 ? (ended ? 1.5 : 4) : 0);
+      const show = Math.min(next ? next.s : Infinity, last.e + 1) - ws[j].s;          // how long it can stay up (finishLines)
+      if (show < CAPTION_MIN_DUR) c += (CAPTION_MIN_DUR - show) * (ended ? 3 : 10);      // gone before it can be read
+      for (let k = j; k < i - 1; k++) { if (score[k] >= 5) c += 12; else if (score[k] >= 3) c += 4; else if (ws[k + 1].s - ws[k].e > 0.6) c += 3; } // two messages in one caption
+      if (i < n) c -= score[i - 1];                                                 // a good place to break
       if (c < best[i]) { best[i] = c; from[i] = j; }
     }
     if (best[i] === Infinity) { best[i] = best[i - 1] + 10; from[i] = i - 1; }
   }
-  const lines = []; for (let i = n; i > 0; i = from[i]) { const part = ws.slice(from[i], i); lines.push({ s: part[0].s, e: part[part.length - 1].e, text: joinWords(part) }); }
+  const lines = []; for (let i = n; i > 0; i = from[i]) { const part = ws.slice(from[i], i); lines.push({ s: part[0].s, e: part[part.length - 1].e, text: balanceEm(joinWords(part)) }); }
   return finishLines(lines.reverse(), opts);
 }
 // Subtitle conventions on finished lines: no period or comma at the end of a line (? and ! stay); each line stays up
-// long enough to read at CAPTION_CPS, borrowing the silence after it but never overlapping the next line; and a gap
-// under 0.3 s between two lines is closed so captions don't flicker off and on.
-export function finishLines(lines, { cps = CAPTION_CPS, minDur = 0.8 } = {}) {
+// long enough to read (CAPTION_MIN_DUR, CAPTION_CPS) by borrowing the silence after it, never overlapping the next line
+// and never past CAPTION_MAX_DUR unless the voice itself runs longer; a gap under 0.3 s is closed so captions don't flicker.
+export function finishLines(lines, { cps = CAPTION_CPS, minDur = CAPTION_MIN_DUR, maxDur = CAPTION_MAX_DUR } = {}) {
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i], next = lines[i + 1];
-    l.text = l.text.replace(/\s*[.,]+$/, '');
-    const want = Math.max(minDur, captionWidth(normKo(l.text)) / cps);
+    l.text = l.text.replace(/\s*[.,]+(\**)$/, '$1');
+    const want = Math.min(Math.max(minDur, capChars(l.text) / cps), Math.max(maxDur, l.e - l.s));
     if (l.e - l.s < want) l.e = Math.max(l.e, Math.min(l.s + want, next ? next.s : Infinity));
     if (next && next.s > l.e && next.s - l.e < 0.3) l.e = next.s;
   }
@@ -164,7 +189,7 @@ export function buildSRT(lines, mapT = t => t, minDur = 0.15) {
   for (const l of lines) {
     let s = mapT(l.s), e = mapT(l.e); if (e - s < minDur) continue;
     if (s < lastEnd) s = lastEnd; if (e - s < minDur) continue;
-    n++; out.push(`${n}\n${srtTime(s)} --> ${srtTime(e)}\n${l.text}\n`); lastEnd = e;
+    n++; out.push(`${n}\n${srtTime(s)} --> ${srtTime(e)}\n${stripEm(l.text)}\n`); lastEnd = e;
   }
   return out.join('\n');
 }
@@ -292,4 +317,24 @@ export function resampleInto(target, targetSr, chans, srcSr, t0) {
     let v = 0; for (let c = 0; c < nch; c++) v += chans[c][j] + (chans[c][j + 1] - chans[c][j]) * f; target[i] = v / nch;
   }
   return end;
+}
+
+// After transcription: stretches with no words that the loudness cut left in (room noise, breathing, a fan, music just
+// above the threshold). [prev word end + pad, next word start - pad] where it is still kept and at least minGap long.
+// Confident (pre-checked) only where the audio there is mostly quiet; a loud stretch may be speech Whisper skipped.
+export function findSpeechGaps(words, segments, env, hop, threshold, opts = {}) {
+  const minGap = opts.minGap ?? 1.0, pad = opts.pad ?? 0.2; const dur = opts.duration ?? (segments.length ? segments[segments.length - 1].e : 0);
+  const ws = words.filter(w => normKo(w.text)); if (!ws.length) return [];
+  const kept = segments.filter(g => g.keep); const out = [];
+  for (let i = 0; i <= ws.length; i++) {
+    const a = (i === 0 ? 0 : ws[i - 1].e + pad), b = (i === ws.length ? dur : ws[i].s - pad);
+    if (b - a < minGap - (i === 0 || i === ws.length ? pad : 2 * pad)) continue;
+    for (const g of kept) {
+      const s = Math.max(a, g.s), e = Math.min(b, g.e); if (e - s < 0.5) continue;
+      let loud = 0, n = 0; if (env) { const i0 = Math.max(0, Math.floor(s / hop)), i1 = Math.min(env.length, Math.ceil(e / hop)); for (let k = i0; k < i1; k++) { n++; if (env[k] > threshold) loud++; } }
+      const frac = n ? loud / n : 0;
+      out.push({ kind: 'gap', s, e, text: frac < 0.35 ? `(말 없는 구간 ${(e - s).toFixed(1)}초)` : `(말 없음 · 소리 있음 — 음악·잡음이거나 인식 못 한 말일 수 있음)`, confident: frac < 0.35 && e - s >= 0.8 });
+    }
+  }
+  return out;
 }

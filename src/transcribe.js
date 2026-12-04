@@ -1,17 +1,29 @@
 // AI 자막·NG tab: extracts 16 kHz mono audio, runs Whisper in a Web Worker, builds SRT and removal candidates.
 // Captions can be corrected line by line afterwards (text, timing, split/merge/delete), imported from SRT, and find/replaced.
 import { planWindows, speechSeconds, dedupeWords } from './asrplan.js';
-import { resplitLines, splitLineAt, CAPTION_CHARS } from './textlogic.js';
+import { resplitLines, splitLineAt, CAPTION_CHARS, finishLines, findSpeechGaps } from './textlogic.js';
 import { wordsFromChunks, dropSilentWords, buildCaptionLines, buildSRT, findFillers, findStutters, findMumbles, findRepeats, findShortBursts, stripFromLines, parseSRT, mergeSpans, resampleInto } from './textlogic.js';
+import { correctWords, cleanCaptionWords, emphasizeLines, clearEmphasis, oddLines, oddReason, parseDict, fixSpelling } from './captionrules.js';
+import { stripEm, capChars, setEmRange, emRangeFromRaw, wordAt, balanceEm } from './emtext.js';
 
 const TARGET_SR = 16000;
-const KIND_CHIP = { filler: '<span class="chip">추임새</span>', stutter: '<span class="chip warn">버벅임</span>', mumble: '<span class="chip">웅얼거림</span>', short: '<span class="chip">짧은 소리</span>' };
+const KIND_CHIP = { filler: '<span class="chip">추임새</span>', stutter: '<span class="chip warn">버벅임</span>', mumble: '<span class="chip">웅얼거림</span>', short: '<span class="chip">짧은 소리</span>', gap: '<span class="chip">말 없음</span>' };
+
+// Emphasis for a selection in an input that shows the raw markup. No selection: the word at the cursor.
+// Returns the new raw text, or null when there is nothing to emphasize.
+export function emphasizeSelection(raw, selA, selB, level) {
+  let [a, b] = emRangeFromRaw(raw, selA ?? 0, selB ?? 0);
+  if (a === b) { [a, b] = wordAt(stripEm(raw), a); }
+  if (a === b) return null;
+  return setEmRange(raw, a, b, level);
+}
 
 export function initTranscribe(api) {
   const { state, toast, saveFile, copyText, outTime, fmtClock, baseName, seek, markSpans, heavyReason, escapeHtml } = api;
   const $ = id => document.getElementById(id);
   const el = { chip: $('aiChip'), model: $('aiModel'), gpu: $('aiGpu'), run: $('btnAiRun'), cancel: $('btnAiCancel'), progress: $('aiProgress'), status: $('aiStatus'), srtOut: $('btnSrtOut'), srtSrc: $('btnSrtSrc'), txtCopy: $('btnTxtCopy'), text: $('aiText'), candChip: $('aiCandChip'), apply: $('btnAiApply'), checkAll: $('btnAiCheckAll'), uncheckAll: $('btnAiUncheckAll'), candBody: $('aiCandBody'), candNote: $('aiCandNote'), rescan: $('btnAiRescan'),
-    optFiller: $('aiOptFiller'), optStutter: $('aiOptStutter'), optRepeat: $('aiOptRepeat'), optMumble: $('aiOptMumble'), optStrip: $('aiOptStrip'),
+    optFiller: $('aiOptFiller'), optStutter: $('aiOptStutter'), optRepeat: $('aiOptRepeat'), optMumble: $('aiOptMumble'), optStrip: $('aiOptStrip'), optGap: $('aiOptGap'),
+    capFix: $('capOptFix'), capClean: $('capOptClean'), capEm: $('capOptEm'), capDict: $('capDict'), capPolish: $('btnCapPolish'), emBar: $('capEmBar'), capEmAuto: $('btnCapEm'), capEmClear: $('btnCapEmClear'), capOdd: $('btnCapOdd'),
     capList: $('capList'), capChip: $('capChip'), capAdd: $('btnCapAdd'), capImport: $('btnCapImport'), capFile: $('capFile'), capFind: $('capFind'), capRepl: $('capReplace'), capReplBtn: $('btnCapReplace'), capFollow: $('capFollow'), capLen: $('capLen'), capResplit: $('btnCapResplit') };
   const ai = { workers: [], running: false, words: [], lines: [], cands: [], forFile: null, wordLevel: true };
   // GPU is on by default where the browser has WebGPU (several times faster); the worker falls back to the CPU if it fails
@@ -20,7 +32,22 @@ export function initTranscribe(api) {
   try { const m = localStorage.getItem('cutdiet:aiModel'); if (m && [...el.model.options].some(o => o.value === m)) el.model.value = m; } catch {}
   el.model.addEventListener('change', () => { try { localStorage.setItem('cutdiet:aiModel', el.model.value); } catch {} });
   // which removal candidates to look for (remembered per browser)
-  const OPT_KEY = 'cutdiet:aiOpts'; const optEls = { filler: el.optFiller, stutter: el.optStutter, repeat: el.optRepeat, mumble: el.optMumble, strip: el.optStrip };
+  const OPT_KEY = 'cutdiet:aiOpts'; const optEls = { filler: el.optFiller, stutter: el.optStutter, repeat: el.optRepeat, mumble: el.optMumble, strip: el.optStrip, gap: el.optGap };
+  for (const k of Object.keys(optEls)) if (!optEls[k]) delete optEls[k];
+  // caption polishing options and the user's dictionary (remembered per browser)
+  const RULE_KEY = 'cutdiet:capRules'; const ruleEls = { fix: el.capFix, clean: el.capClean, em: el.capEm };
+  try { const o = JSON.parse(localStorage.getItem(RULE_KEY) || '{}'); for (const [k, v] of Object.entries(o)) if (ruleEls[k] && typeof v === 'boolean') ruleEls[k].checked = v; if (el.capDict && typeof o.dict === 'string') el.capDict.value = o.dict; } catch {}
+  const saveRules = () => { try { localStorage.setItem(RULE_KEY, JSON.stringify({ fix: !!(el.capFix && el.capFix.checked), clean: !!(el.capClean && el.capClean.checked), em: !!(el.capEm && el.capEm.checked), dict: el.capDict ? el.capDict.value : '' })); } catch {} };
+  for (const c of [el.capFix, el.capClean, el.capEm, el.capDict]) if (c) c.addEventListener('change', saveRules);
+  const rule = k => !!(ruleEls[k] && ruleEls[k].checked);
+  const dict = () => parseDict(el.capDict ? el.capDict.value : '');
+  // words -> caption lines with every rule: corrected words, fillers/stutters left out, 12–16 characters, key words colored
+  function captionsFromWords(words) {
+    const src = rule('clean') ? cleanCaptionWords(words) : words;
+    let lines = clampEnd(buildCaptionLines(src, lenOpts()));
+    if (rule('em')) lines = emphasizeLines(lines, words, { env: state.env, hop: api.HOP });
+    return lines;
+  }
   try { const o = JSON.parse(localStorage.getItem(OPT_KEY) || '{}'); for (const [k, v] of Object.entries(o)) if (optEls[k] && typeof v === 'boolean') optEls[k].checked = v; } catch {}
   for (const [k, c] of Object.entries(optEls)) c.addEventListener('change', () => { try { localStorage.setItem(OPT_KEY, JSON.stringify(Object.fromEntries(Object.entries(optEls).map(([a, b]) => [a, b.checked])))); } catch {} if (k !== 'strip') { computeCands(); renderCands(); } });
 
@@ -137,20 +164,26 @@ export function initTranscribe(api) {
       const windows = planWindows(state.env, api.HOP, state.params.threshold, state.duration);
       const result = useEngine ? await state.hooks.transcribe({ model, signal: ai.abort.signal, onProgress: (frac, text) => setProgress(frac, text) }) : await transcribePool({ audio, model, device, windows, t0 });
       if (!ai.running) throw new Error('canceled');
-      const raw = wordsFromChunks(result.chunks, state.duration); ai.words = dropSilentWords(raw, state.env, api.HOP, state.params.threshold - 6); ai.wordLevel = result.wordLevel !== false; ai.forFile = fileKey();
-      const dropped = raw.length - ai.words.length;
-      if (!ai.words.length && result.text) ai.words = [{ text: result.text.trim(), s: 0, e: state.duration }];
-      ai.lines = clampEnd(buildCaptionLines(ai.words, { maxChars: lineChars() }));
-      computeCands();
-      renderResults(); el.text.closest('details').open = false; changed();
+      const raw = wordsFromChunks(result.chunks, state.duration); const heard = dropSilentWords(raw, state.env, api.HOP, state.params.threshold - 6); ai.wordLevel = result.wordLevel !== false; ai.forFile = fileKey();
+      const dropped = raw.length - heard.length;
+      ingestWords(heard.length || !result.text ? heard : [{ text: result.text.trim(), s: 0, e: state.duration }]);
+      el.text.closest('details').open = false;
       const took = (performance.now() - t0) / 1000;
-      setProgress(1, `완료 · ${ai.lines.length}줄 · ${fmtClock(took, false)} 걸림${dropped ? ` · 무음 구간의 환청 ${dropped}단어 제거` : ''}${ai.wordLevel ? '' : ' · 이 모델은 단어 단위 시간을 주지 않아 추임새·버벅임 감지는 건너뜀'}`);
+      const odd = oddLines(ai.lines).length;
+      setProgress(1, `완료 · ${ai.lines.length}줄 · ${fmtClock(took, false)} 걸림${dropped ? ` · 무음 구간의 환청 ${dropped}단어 제거` : ''}${odd ? ` · 확인이 필요한 줄 ${odd}개 (빨간 테두리)` : ''}${ai.wordLevel ? '' : ' · 이 모델은 단어 단위 시간을 주지 않아 추임새·버벅임 감지는 건너뜀'}`);
       toast(`자막 완료 · 삭제 후보 ${ai.cands.length}개 · 아래 자막 편집에서 바로 고칠 수 있습니다`, 3500);
     } catch (e) {
       if (/canceled/.test(String(e.message))) { el.status.textContent = '중단했습니다'; }
       else { console.error(e); el.status.textContent = '실패: ' + humanError(e.message); }
       el.progress.hidden = true;
     } finally { ai.running = false; el.run.disabled = false; el.cancel.hidden = true; stopWorker(); }
+  }
+  // Recognized words -> corrected words, captions by the rules, removal candidates (also the entry point for tests)
+  function ingestWords(heard) {
+    ai.words = rule('fix') ? correctWords(heard, { dict: dict() }) : heard; ai.forFile = fileKey(); lastKey = ai.forFile;
+    ai.lines = captionsFromWords(ai.words); if (api.ensureBurn) api.ensureBurn();
+    computeCands(); renderResults(); changed();
+    return ai.lines;
   }
   function confirmLong() { toast('30분이 넘는 영상은 인식에 30분 이상 걸릴 수 있습니다. 진행합니다', 4000); return true; }
   function humanError(msg) {
@@ -172,6 +205,7 @@ export function initTranscribe(api) {
       if (el.optMumble.checked) list.push(...findMumbles(w, state.env, api.HOP, state.params.threshold));
     }
     if (w.length && el.optRepeat.checked) list.push(...findRepeats(w));
+    if (w.length && ai.wordLevel && el.optGap && el.optGap.checked) list.push(...findSpeechGaps(w, state.segments, state.env, api.HOP, state.params.threshold, { duration: state.duration }));
     // before 자막 만들기: the sound scan (audiologic.js) + short sounds standing alone between pauses
     if (!w.length && !state.isDemo && state.hasMedia) {
       const raw = snd.key === fileKey() && snd.raw ? snd.raw : [];
@@ -261,7 +295,7 @@ export function initTranscribe(api) {
   function staleWarn() { const key = fileKey(); if (ai.forFile && key && ai.forFile !== key) toast('이 자막은 다른 영상에서 만든 것입니다', 3000); }
   el.srtOut.addEventListener('click', async () => { staleWarn(); const srt = buildSRT(ai.lines, t => outTime(state.segments, t)); if (!srt.trim()) { toast('편집 후 남는 자막이 없습니다'); return; } await saveFile(state.exportSrtName || `${baseName(state.file ? state.file.name : 'video')}_cut.srt`, srt); });
   el.srtSrc.addEventListener('click', async () => { staleWarn(); await saveFile(`${baseName(state.file ? state.file.name : 'video')}_original.srt`, buildSRT(ai.lines)); });
-  el.txtCopy.addEventListener('click', () => copyText(ai.lines.map(l => l.text).join('\n')));
+  el.txtCopy.addEventListener('click', () => copyText(ai.lines.map(l => stripEm(l.text)).join('\n')));
   // bulk correction in the text box: keep timings, take the words
   el.text.addEventListener('change', () => {
     const rows = el.text.value.split('\n').map(s => s.trim()).filter(Boolean);
@@ -278,13 +312,18 @@ export function initTranscribe(api) {
     const n = ai.lines.length; el.capChip.textContent = `${n}줄`;
     el.srtOut.disabled = el.srtSrc.disabled = el.txtCopy.disabled = !n;
     if (!n) { el.capList.innerHTML = '<p class="muted small" style="padding:10px">자막이 없습니다. ① 자막 만들기를 실행하거나, SRT 파일을 불러오거나, 재생 위치에 직접 추가하세요.</p>'; return; }
-    el.capList.innerHTML = ai.lines.map((l, i) => `<div class="caprow" data-i="${i}"><button class="link mono" data-act="seek" title="이 줄로 이동해 재생">▶ ${fmtClock(l.s)}</button><span class="captime"><input class="mono" data-f="s" value="${fmtClock(l.s)}" aria-label="시작 시간" title="시작 (분:초)"><span class="muted">–</span><input class="mono" data-f="e" value="${fmtClock(l.e)}" aria-label="끝 시간" title="끝 (분:초)"></span><input class="captext" data-f="text" value="${escapeHtml(l.text)}" aria-label="자막 ${i + 1}"><span class="capacts"><button class="btn sm ghost" data-act="s-here" title="시작을 현재 재생 위치로">⇤</button><button class="btn sm ghost" data-act="e-here" title="끝을 현재 재생 위치로">⇥</button><button class="btn sm ghost" data-act="split" title="재생 위치(또는 가운데)에서 둘로 나누기">✂</button><button class="btn sm ghost" data-act="merge" title="다음 줄과 합치기"${i === n - 1 ? ' disabled' : ''}>⇣</button><button class="btn sm ghost" data-act="del" title="이 줄 삭제">✕</button></span></div>`).join('');
-    lastActive = -1; highlight(true);
+    const maxC = lenOpts().maxChars;
+    el.capList.innerHTML = ai.lines.map((l, i) => { const odd = oddReason(l); const n = capChars(l.text); return `<div class="caprow${odd ? ' odd' : ''}" data-i="${i}"><button class="link mono" data-act="seek" title="이 줄로 이동해 재생">▶ ${fmtClock(l.s)}</button><span class="captime"><input class="mono" data-f="s" value="${fmtClock(l.s)}" aria-label="시작 시간" title="시작 (분:초)"><span class="muted">–</span><input class="mono" data-f="e" value="${fmtClock(l.e)}" aria-label="끝 시간" title="끝 (분:초)"></span><input class="captext" data-f="text" value="${escapeHtml(l.text)}" aria-label="자막 ${i + 1}"><span class="capacts"><button class="btn sm ghost" data-act="s-here" title="시작을 현재 재생 위치로">⇤</button><button class="btn sm ghost" data-act="e-here" title="끝을 현재 재생 위치로">⇥</button><button class="btn sm ghost" data-act="split" title="재생 위치(또는 가운데)에서 둘로 나누기">✂</button><button class="btn sm ghost" data-act="merge" title="다음 줄과 합치기"${i === n - 1 ? ' disabled' : ''}>⇣</button><button class="btn sm ghost" data-act="del" title="이 줄 삭제">✕</button></span><span class="capn mono${n > maxC ? ' over' : ''}" title="띄어쓰기 포함 글자 수 · 노출 ${(l.e - l.s).toFixed(1)}초">${n}자</span>${odd ? `<span class="oddmark" title="${escapeHtml(odd)}">⚠</span>` : ''}</div>`; }).join('');
+    lastActive = -1; highlight(true); updateOdd();
   }
-  el.capList.addEventListener('input', e => { const inp = e.target.closest('input[data-f="text"]'); if (!inp) return; const l = ai.lines[Number(inp.closest('.caprow').dataset.i)]; if (!l) return; l.text = inp.value; l.edited = true; changed(); });
+  el.capList.addEventListener('input', e => {
+    const inp = e.target.closest('input[data-f="text"]'); if (!inp) return; const row = inp.closest('.caprow'); const l = ai.lines[Number(row.dataset.i)]; if (!l) return;
+    l.text = inp.value; l.edited = true; const cn = row.querySelector('.capn'); if (cn) { const n = capChars(l.text); cn.textContent = `${n}자`; cn.classList.toggle('over', n > lenOpts().maxChars); }
+    changed();
+  });
   el.capList.addEventListener('change', e => {
     const inp = e.target.closest('input[data-f]'); if (!inp) return; const i = Number(inp.closest('.caprow').dataset.i); const l = ai.lines[i]; if (!l) return;
-    if (inp.dataset.f === 'text') { if (!inp.value.trim()) { ai.lines.splice(i, 1); renderEditor(); } changed(); return; }
+    if (inp.dataset.f === 'text') { const v = balanceEm(inp.value.replace(/\s+/g, ' ').trim()); if (!stripEm(v).trim()) { ai.lines.splice(i, 1); renderEditor(); } else if (v !== l.text) { l.text = v; inp.value = v; } changed(); return; }
     const v = parseClock(inp.value); if (!isFinite(v)) { inp.value = fmtClock(l[inp.dataset.f]); toast('시간은 분:초 형식으로 입력하세요 (예: 1:23.5)'); return; }
     l[inp.dataset.f] = Math.max(0, Math.min(state.duration || v, v)); if (l.e <= l.s) l.e = l.s + 0.3; l.edited = true; sortLines(); renderEditor(); changed();
   });
@@ -309,12 +348,22 @@ export function initTranscribe(api) {
     }
     renderEditor(); changed();
   });
-  el.capAdd.addEventListener('click', () => {
-    if (!state.duration) { toast('먼저 영상을 불러오세요'); return; }
-    const t = state.cur; const nextL = ai.lines.find(l => l.s > t + 0.05); const e = Math.min(state.duration, nextL ? Math.max(t + 0.5, Math.min(t + 2.5, nextL.s)) : t + 2.5);
-    const inside = ai.lines.find(l => t >= l.s && t < l.e); if (inside) { toast('이 위치에는 이미 자막이 있습니다. 그 줄의 ✂로 나누거나 글자를 고치세요'); focusLine(inside); return; }
-    const nl = { s: t, e, text: '새 자막', edited: true }; ai.lines.push(nl); sortLines(); if (!ai.forFile) ai.forFile = fileKey(); renderEditor(); changed(); focusLine(nl, true);
-  });
+  // New caption at t (from the + button, the timeline's caption lane or its double-click): fills the free space up to 2 s.
+  // Returns the line, or null with a toast when there is no room. One caption at a time on screen, so never overlapping.
+  function addCaption(t, { focus = true, text = '새 자막' } = {}) {
+    syncFile();
+    if (!state.duration) { toast('먼저 영상을 불러오세요'); return null; }
+    t = Math.max(0, Math.min(state.duration - 0.2, t));
+    const inside = ai.lines.find(l => t >= l.s && t < l.e); if (inside) { toast('이 위치에는 이미 자막이 있습니다. 그 자막을 고르거나 ✂로 나누세요'); if (focus) focusLine(inside); return null; }
+    const nextL = ai.lines.find(l => l.s > t + 0.01); const room = (nextL ? nextL.s : state.duration) - t;
+    if (room < 0.4) { toast('다음 자막과 너무 가깝습니다. 조금 앞에서 추가하세요'); return null; }
+    if (api.pushUndo) api.pushUndo();
+    const nl = { s: t, e: t + Math.min(2, room), text, edited: true, _tlAdded: true }; ai.lines.push(nl); sortLines(); if (!ai.forFile) ai.forFile = fileKey();
+    if (api.ensureBurn) api.ensureBurn();
+    renderEditor(); changed(); if (focus) focusLine(nl, true);
+    return nl;
+  }
+  el.capAdd.addEventListener('click', () => addCaption(state.cur));
   function focusLine(l, selectAll) { const i = ai.lines.indexOf(l); const inp = el.capList.querySelector(`.caprow[data-i="${i}"] input[data-f="text"]`); if (inp) { inp.focus(); if (selectAll) inp.select(); } }
   el.capImport.addEventListener('click', () => el.capFile.click());
   el.capFile.addEventListener('change', async () => {
@@ -322,14 +371,14 @@ export function initTranscribe(api) {
     try {
       const lines = parseSRT(await f.text()); if (!lines.length) { toast('자막 줄을 찾지 못했습니다 (SRT·VTT 파일인지 확인하세요)'); return; }
       if (ai.lines.length && !confirm(`지금 자막 ${ai.lines.length}줄을 "${f.name}"(${lines.length}줄)로 바꿀까요?`)) return;
-      ai.lines = lines.map(l => ({ ...l, edited: true })); ai.words = []; computeCands(); ai.forFile = fileKey(); renderResults(); changed();
+      ai.lines = lines.map(l => ({ ...l, edited: true })); ai.words = []; computeCands(); ai.forFile = fileKey(); if (api.ensureBurn) api.ensureBurn(); renderResults(); changed();
       toast(`${lines.length}줄을 불러왔습니다. 원본 영상 시간 기준 SRT여야 맞습니다`, 3500);
     } catch { toast('자막 파일을 읽지 못했습니다'); }
   });
   el.capReplBtn.addEventListener('click', () => {
     const find = el.capFind.value; if (!find) { toast('찾을 말을 입력하세요'); el.capFind.focus(); return; }
     const repl = el.capRepl.value; let n = 0;
-    for (const l of ai.lines) { const parts = l.text.split(find); if (parts.length > 1) { n += parts.length - 1; l.text = parts.join(repl).replace(/\s{2,}/g, ' ').trim(); l.edited = true; } }
+    for (const l of ai.lines) { const parts = l.text.split(find); if (parts.length > 1) { n += parts.length - 1; l.text = balanceEm(parts.join(repl).replace(/\s{2,}/g, ' ').trim()); l.edited = true; } }
     ai.lines = ai.lines.filter(l => l.text); renderEditor(); if (n) changed();
     toast(n ? `${n}곳을 바꿨습니다` : `"${find}"을(를) 찾지 못했습니다`);
   });
@@ -349,8 +398,10 @@ export function initTranscribe(api) {
   setInterval(() => highlight(false), 200);
 
   // reset when a new file is opened (a restored project brings its captions back through setLines)
+  // (checked on a timer and before every edit, so a caption added right after opening a video is not wiped a moment later)
   let lastKey = null;
-  setInterval(() => { const key = fileKey(); if (key !== lastKey) { lastKey = key; if (ai.running) { ai.running = false; stopWorker(); el.run.disabled = false; el.cancel.hidden = true; } ai.words = []; ai.lines = []; ai.cands = []; if (!state.analyzing) computeCands(); el.text.value = ''; el.progress.hidden = true; el.status.textContent = state.hasMedia ? '준비됨. "자막 만들기"를 누르세요.' : '영상을 불러온 뒤 실행하세요.'; renderResults(); } }, 500);
+  function syncFile() { const key = fileKey(); if (key !== lastKey) { lastKey = key; if (ai.running) { ai.running = false; stopWorker(); el.run.disabled = false; el.cancel.hidden = true; } ai.words = []; ai.lines = []; ai.cands = []; if (!state.analyzing) computeCands(); el.text.value = ''; el.progress.hidden = true; el.status.textContent = state.hasMedia ? '준비됨. "자막 만들기"를 누르세요.' : '영상을 불러온 뒤 실행하세요.'; renderResults(); } }
+  setInterval(syncFile, 500); document.addEventListener('cutdiet:analyzed', syncFile);
   function setLines(lines) {
     lastKey = fileKey(); ai.words = []; computeCands(); ai.forFile = lastKey;
     ai.lines = (lines || []).map(l => ({ s: Number(l.s), e: Number(l.e), text: String(l.text || ''), edited: !!l.edited })).filter(l => l.e > l.s && l.text).sort((a, b) => a.s - b.s);
@@ -366,11 +417,12 @@ export function initTranscribe(api) {
   function toggleCand(c) { if (!ai.cands.includes(c)) return; c.on = !c.on; renderCands(); }
   // line length: how many characters fit on one caption line (shorts need shorter lines)
   function lineChars() { return Number(el.capLen && el.capLen.value) || CAPTION_CHARS; }
+  function lenOpts() { const max = lineChars(); return { maxChars: max, minChars: Math.round(max * 0.75) }; }
   try { const v = localStorage.getItem('cutdiet:capLen'); if (v && el.capLen && [...el.capLen.options].some(o => o.value === v)) el.capLen.value = v; } catch {}
   if (el.capLen) el.capLen.addEventListener('change', () => { try { localStorage.setItem('cutdiet:capLen', el.capLen.value); } catch {} });
   if (el.capResplit) el.capResplit.addEventListener('click', () => {
     if (!ai.lines.length) { toast('먼저 자막을 만들거나 불러오세요'); return; }
-    const before = ai.lines.length; if (api.pushUndo) api.pushUndo(); swapLines(clampEnd(resplitLines(ai.lines, ai.words, { maxChars: lineChars() }))); renderEditor(); changed();
+    const before = ai.lines.length; if (api.pushUndo) api.pushUndo(); swapLines(clampEnd(resplitLines(ai.lines, ai.words, lenOpts()))); renderEditor(); changed();
     toast(`문장 단위로 다시 나눴습니다 (${before}줄 → ${ai.lines.length}줄)`, 2200);
   });
   // timeline split: cut the caption under t in two at a natural word boundary
@@ -379,5 +431,51 @@ export function initTranscribe(api) {
     const two = splitLineAt(l, t, ai.words); if (!two) return false;
     ai.lines.splice(ai.lines.indexOf(l), 1, ...two); renderEditor(); changed(); return two;
   }
-  return { getLines: () => ai.lines, setLines, splitCaptionAt, replaceLines, refresh: renderEditor, getCands: () => ai.cands, toggleCand, focusCaption };
+  // ---- emphasis toolbar: color the selected characters (or the word at the cursor) of the caption being edited ----
+  let lastCapInput = null;
+  el.capList.addEventListener('focusin', e => { const inp = e.target.closest('input[data-f="text"]'); if (inp) lastCapInput = inp; });
+  if (el.emBar) {
+    el.emBar.addEventListener('mousedown', e => { if (e.target.closest('button[data-em]')) e.preventDefault(); }); // keep the selection in the caption box
+    el.emBar.addEventListener('click', e => {
+      const b = e.target.closest('button[data-em]'); if (!b) return;
+      const inp = lastCapInput && el.capList.contains(lastCapInput) ? lastCapInput : null;
+      if (!inp) { toast('자막 줄의 글자를 고르거나 커서를 둔 뒤 누르세요'); return; }
+      const l = ai.lines[Number(inp.closest('.caprow').dataset.i)]; if (!l) return;
+      const next = emphasizeSelection(inp.value, inp.selectionStart, inp.selectionEnd, Number(b.dataset.em));
+      if (next == null) { toast('강조할 글자를 고르세요'); return; }
+      if (api.pushUndo) api.pushUndo(); l.text = next; l.edited = true; inp.value = next; inp.focus(); changed();
+    });
+  }
+  if (el.capEmAuto) el.capEmAuto.addEventListener('click', () => { if (!ai.lines.length) { toast('먼저 자막을 만드세요'); return; } if (api.pushUndo) api.pushUndo(); const n = autoEmphasize(true); toast(n ? `핵심 키워드 ${n}곳을 강조했습니다` : '강조할 만한 키워드를 찾지 못했습니다 (억지로 넣지 않음)', 2200); });
+  if (el.capEmClear) el.capEmClear.addEventListener('click', () => { if (!ai.lines.length) return; if (api.pushUndo) api.pushUndo(); ai.lines = clearEmphasis(ai.lines); renderEditor(); changed(); toast('색 강조를 모두 뺐습니다', 1500); });
+  // Mark the key words automatically; lines the user emphasized by hand stay as they are. Returns how many were added.
+  function autoEmphasize(force) {
+    if (!ai.lines.length) return 0; const had = ai.lines.filter(l => /\*/.test(l.text)).length;
+    if (had && !force) return 0;
+    const next = emphasizeLines(ai.lines, ai.words, { env: state.env, hop: api.HOP }); let n = 0;
+    next.forEach((l, i) => { if (l.text !== ai.lines[i].text) { ai.lines[i].text = l.text; n++; } });
+    if (n) { renderEditor(); changed(); }
+    return n;
+  }
+  // ---- re-polish existing captions: correct, leave out fillers, re-split by the rules, emphasize ----
+  if (el.capPolish) el.capPolish.addEventListener('click', () => {
+    if (!ai.lines.length) { toast('먼저 자막을 만들거나 불러오세요'); return; }
+    if (api.pushUndo) api.pushUndo(); const before = ai.lines.length; const d = dict();
+    if (ai.words.length && !ai.lines.some(l => l.edited)) { ai.words = rule('fix') ? correctWords(ai.words, { dict: d }) : ai.words; swapLines(captionsFromWords(ai.words)); }
+    else {
+      // hand-edited captions: fix each line's text, then re-split while keeping the words' timing where it is known
+      const fixed = ai.lines.map(l => { if (!rule('fix')) return l; const ws = correctWords(l.text.split(/\s+/).map((t, k) => ({ text: t, s: l.s + k * 0.01, e: l.s + k * 0.01 + 0.005 })), { dict: d }); const text = balanceEm(ws.map(w => w.text).join(' ')); return text !== l.text ? { ...l, text, edited: true } : l; });
+      let lines = clampEnd(resplitLines(fixed, ai.words, lenOpts()));
+      if (rule('em')) lines = emphasizeLines(lines, ai.words, { env: state.env, hop: api.HOP });
+      swapLines(lines);
+    }
+    renderEditor(); changed(); toast(`다시 다듬었습니다 (${before}줄 → ${ai.lines.length}줄)`, 2200);
+  });
+  // ---- lines that may have been misheard: count + jump to the next one ----
+  let oddAt = -1;
+  function updateOdd() { if (!el.capOdd) return; const n = oddLines(ai.lines).length; el.capOdd.hidden = !n; el.capOdd.textContent = `확인 필요 ${n}줄 →`; }
+  if (el.capOdd) el.capOdd.addEventListener('click', () => { const list = oddLines(ai.lines); if (!list.length) { updateOdd(); return; } const nx = list.find(o => o.i > oddAt) || list[0]; oddAt = nx.i; const l = ai.lines[nx.i]; seek(l.s + 0.01); focusLine(l, true); toast(`${fmtClock(l.s)} · ${nx.reason}`, 2600); });
+  // a caption typed elsewhere (inspector, preview): update just its row instead of rebuilding the list
+  function refreshLine(l) { const i = ai.lines.indexOf(l); const row = el.capList.querySelector(`.caprow[data-i="${i}"]`); if (!row) { renderEditor(); return; } const inp = row.querySelector('input[data-f="text"]'); if (inp && document.activeElement !== inp) inp.value = l.text; const cn = row.querySelector('.capn'); if (cn) { const n = capChars(l.text); cn.textContent = `${n}자`; cn.classList.toggle('over', n > lenOpts().maxChars); } }
+  return { ingestWords, refreshLine, getLines: () => ai.lines, getWords: () => ai.words, setLines, splitCaptionAt, replaceLines, refresh: renderEditor, getCands: () => ai.cands, toggleCand, focusCaption, addCaption, autoEmphasize: () => autoEmphasize(false), emphasizeSelection };
 }

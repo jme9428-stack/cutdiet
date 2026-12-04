@@ -125,6 +125,22 @@ kbd{font-family:var(--font-mono);font-size:11px;border:1px solid var(--line-stro
 .capbar{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .capbar input[type=text]{width:10ch;flex:1 1 90px;font:inherit;font-size:12.5px;padding:4px 6px;border:1px solid var(--line-strong);border-radius:7px;background:var(--surface);color:var(--fg)}
 .opts{display:flex;flex-wrap:wrap;gap:4px 14px;margin:6px 0 8px}
+.embar{margin-top:8px}
+.embar .sep{flex:0 0 1px;align-self:stretch;background:var(--line);margin:0 2px}
+.btn.em1{border-color:#E8B500;color:#9A7400}
+.btn.em2{border-color:#E5533D;color:#C23A26}
+html[data-theme="dark"] .btn.em1{color:#FFD43B}html[data-theme="dark"] .btn.em2{color:#FF7A6B}
+.btn.warn{border-color:#E5533D;color:#C23A26}
+.caprow.odd .captext{border-color:#E5533D;background:rgba(229,83,61,.06)}
+.caprow .capn{font-size:11px;min-width:4.5ch;text-align:right}
+.caprow .capn.over{color:#C23A26;font-weight:600}
+.caprow .oddmark{color:#C23A26;font-size:12px;cursor:help}
+#capDict{width:100%;min-height:58px;font:inherit;font-size:12.5px;padding:6px 7px;border:1px solid var(--line-strong);border-radius:7px;background:var(--surface);color:var(--fg);margin:4px 0 6px;box-sizing:border-box}
+.autoedit{border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin:4px 0 12px;background:var(--surface)}
+.autoedit .sh{margin-top:0}
+.ins .embtns{display:flex;gap:4px;flex-wrap:wrap;margin:4px 0}
+.ins .capmeta{font-size:11.5px}
+.ins .capmeta.over{color:#C23A26}
 .fxlist li.on{outline:2px solid var(--accent)}
 .tlwrap{display:flex;align-items:flex-start}
 .tlwrap canvas#tl{flex:1 1 auto;min-width:0;border-top-left-radius:0;border-bottom-left-radius:0}
@@ -479,14 +495,26 @@ details.sect > :not(summary){margin-bottom:8px}
       <label class="switch" title="빠른 그래픽카드가 있으면 GPU로, 아니면 CPU 여러 개로 동시에 인식합니다"><input type="checkbox" id="aiGpu" checked>GPU로 빠르게 (지원되면 자동)</label>
       <p class="hint">음성 인식은 내 브라우저 안에서만 돌아갑니다. 처음 한 번 모델을 내려받고(가장 정확 약 760MB), 영상 길이와 비슷한 시간이 걸립니다. 급하면 빠름(small)을 고르세요.</p>
     </details>
+    <details class="sect" id="capRules">
+      <summary>자동 다듬기 · 내 단어 사전</summary>
+      <div class="opts">
+        <label class="switch" title="잘못 붙거나 떨어진 조사·단위, 자주 틀리는 맞춤법(안되요→안돼요, 할께요→할게요), 반복되는 환청 문장, 다른 나라 글자를 고칩니다"><input type="checkbox" id="capOptFix" checked>말이 되게 자동 교정</label>
+        <label class="switch" title="어·음 같은 추임새와 그 그러니까 같은 말 반복은 자막에서 뺍니다 (영상은 그대로)"><input type="checkbox" id="capOptClean" checked>추임새·반복 표현 빼기</label>
+        <label class="switch" title="숫자·핵심어처럼 정말 강조할 곳만 노랑(가끔 빨강)으로. 억지로 넣지 않습니다"><input type="checkbox" id="capOptEm" checked>핵심 키워드 색 강조</label>
+      </div>
+      <label class="small muted" for="capDict">내 단어 사전 · 채널 이름·사람 이름·전문 용어를 한 줄에 하나씩 (비슷하게 잘못 들린 말을 이 말로 고침). <code>틀린말 =&gt; 바른말</code>은 그대로 바꿈</label>
+      <textarea id="capDict" rows="3" placeholder="컷다이어트&#10;5A 스틱&#10;오픈 에이아이 => OpenAI" aria-label="내 단어 사전"></textarea>
+      <div class="row"><button class="btn sm" id="btnCapPolish" title="지금 자막에 교정·정리·줄 나누기·강조를 다시 적용합니다">지금 자막 다시 다듬기</button></div>
+    </details>
 
     <h3 class="sh">자막 편집 <span class="chip" id="capChip">0줄</span></h3>
     <div class="capbar">
       <button class="btn sm" id="btnCapAdd" title="재생 위치에 새 자막 줄 추가">+ 자막 추가</button>
       <button class="btn sm" id="btnCapResplit" title="말이 되는 곳에서 끊어 문장 단위로 다시 나눕니다 (고친 자막에도 적용)">문장 단위로 다시 나누기</button>
-      <select id="capLen" aria-label="한 줄 글자 수" title="자막은 늘 한 줄입니다. 한글 1자, 영문·숫자·띄어쓰기 0.5자로 셉니다"><option value="12">한 줄 12자 (숏츠)</option><option value="16" selected>한 줄 16자 (표준)</option><option value="20">한 줄 20자 (길게)</option></select>
+      <select id="capLen" aria-label="자막 글자 수" title="자막은 늘 한 줄이고 띄어쓰기를 포함해 셉니다. 한 화면에 한 문장, 1.2~2초(최대 3초) 노출"><option value="12">8~12자 (숏츠)</option><option value="16" selected>12~16자 (표준·권장)</option><option value="20">16~20자 (길게)</option></select>
       <label class="switch small"><input type="checkbox" id="capFollow" checked>재생 위치 따라가기</label>
     </div>
+    <div class="capbar embar" id="capEmBar"><span class="small muted">선택한 글자</span><button class="btn sm em1" data-em="1" title="고른 글자(없으면 커서가 있는 단어)를 노랑으로 강조 · *단어*">노랑 강조</button><button class="btn sm em2" data-em="2" title="정말 중요한 곳만 빨강으로 · **단어**">빨강 강조</button><button class="btn sm ghost" data-em="0" title="강조 빼기">강조 빼기</button><span class="sep"></span><button class="btn sm" id="btnCapEm" title="핵심 키워드를 찾아 자동으로 강조합니다 (직접 강조한 줄은 그대로)">핵심 자동 강조</button><button class="btn sm ghost" id="btnCapEmClear" title="모든 자막의 색 강조를 뺍니다">강조 모두 빼기</button><button class="btn sm warn" id="btnCapOdd" hidden title="말이 이상하게 인식됐을 수 있는 줄로 차례로 이동">확인 필요 0줄</button></div>
     <div class="caplist" id="capList"></div>
     <details class="sect">
       <summary>찾아 바꾸기 · 텍스트로 한 번에 고치기</summary>
@@ -501,6 +529,7 @@ details.sect > :not(summary){margin-bottom:8px}
     <div class="field"><span class="pair"><label for="subFont">글꼴</label><select id="subFont" title="무료 상업용 한글 글꼴 35종"></select></span><button class="btn sm ghost" id="btnFontPick" title="내 컴퓨터의 글꼴 파일">내 글꼴</button><input type="file" id="subFontFile" class="sr" tabindex="-1" accept=".ttf,.otf,.woff,.woff2,font/*"></div>
     <div class="field"><span class="pair grow"><label for="subSize">크기</label><input type="range" id="subSize" min="25" max="150" step="1" value="55"><span class="mono small" id="subSizeVal">5.5%</span></span></div>
     <div class="field"><span class="pair"><label for="subColor">글자</label><input type="color" id="subColor" value="#ffffff"></span><span class="pair"><label for="subStroke">외곽선</label><input type="color" id="subStroke" value="#000000"><input type="range" id="subStrokeW" min="0" max="30" step="1" value="16" title="외곽선 두께" aria-label="외곽선 두께" style="flex:0 1 80px;min-width:60px"></span></div>
+    <div class="field"><span class="pair"><label for="subEm1">강조</label><input type="color" id="subEm1" value="#ffd43b" title="강조 색 (*단어*)"><input type="color" id="subEm2" value="#ff4d4f" title="강한 강조 색 (**단어**)" aria-label="강한 강조 색"></span><label class="switch" title="강조한 단어만 조금 크게 (1.08배). 나머지 자막 크기는 항상 같습니다"><input type="checkbox" id="subEmBig" checked>강조 단어 살짝 크게</label></div>
     <details class="sect">
       <summary>위치·효과·배경</summary>
       <div class="field"><span class="pair"><label for="subPos">위치</label><select id="subPos"><option value="bottom">아래</option><option value="center">가운데</option><option value="top">위</option><option value="custom">직접 배치 (화면에서 끌기)</option></select></span><span class="pair"><label for="subAnim">등장</label><select id="subAnim"></select></span></div>
@@ -524,10 +553,11 @@ details.sect > :not(summary){margin-bottom:8px}
       <label class="switch" title="그 그러니까 / 저 저는 처럼 말이 꼬인 부분의 첫 시도"><input type="checkbox" id="aiOptStutter" checked>버벅임</label>
       <label class="switch" title="같은 문장을 다시 말한 경우, 앞의 것"><input type="checkbox" id="aiOptRepeat" checked>다시 말한 NG</label>
       <label class="switch" title="소리는 있는데 말로 인식되지 않은 구간 (숨소리일 수도 있어 체크하지 않음)"><input type="checkbox" id="aiOptMumble">웅얼거림</label>
+      <label class="switch" title="자막을 만든 뒤: 잡음·숨소리 때문에 무음으로 안 잘렸지만 아무 말도 없는 구간"><input type="checkbox" id="aiOptGap" checked>말 없는 구간</label>
       <label class="switch" title="삭제한 말이 자막 글자에 남지 않게"><input type="checkbox" id="aiOptStrip" checked>자막에서도 지우기</label>
     </div>
     <div class="row"><button class="btn sm primary" id="btnAiApply" disabled>체크한 항목 지우기</button><button class="btn sm" id="btnAiCheckAll" disabled>모두 체크</button><button class="btn sm" id="btnAiUncheckAll" disabled>모두 해제</button><button class="btn sm ghost" id="btnAiRescan" title="켜 둔 종류로 다시 찾기">다시 찾기</button></div>
-    <div class="legend-cand"><i style="background:#E0A030"></i>추임새 <i style="background:#E5533D"></i>버벅임 <i style="background:#C2185B"></i>NG <i style="background:#8592A3"></i>웅얼·짧은 소리 · 타임라인 <b>NG 후보</b> 줄에도 표시</div>
+    <div class="legend-cand"><i style="background:#E0A030"></i>추임새 <i style="background:#E5533D"></i>버벅임 <i style="background:#C2185B"></i>NG <i style="background:#8592A3"></i>웅얼·짧은 소리 <i style="background:#3E9C8C"></i>말 없는 구간 · 타임라인 <b>NG 후보</b> 줄에도 표시</div>
     <div class="tbl"><table><thead><tr><th></th><th>종류</th><th>듣기</th><th>범위</th><th>내용</th><th>길이</th></tr></thead><tbody id="aiCandBody"><tr><td colspan="6" class="muted">영상을 불러오면 후보가 여기에 표시됩니다.</td></tr></tbody></table></div>
   </section>
 
@@ -572,6 +602,17 @@ details.sect > :not(summary){margin-bottom:8px}
   <section class="tabpanel" id="tab-decorate" role="tabpanel" hidden>
     <h2 class="ph">효과</h2>
     <p class="hint" id="fxSummary"></p>
+    <div class="autoedit">
+      <h3 class="sh">자동 편집 <span class="chip">효과음 · 줌 · 강조</span></h3>
+      <div class="field"><span class="pair"><label for="autoStyle">결</label><select id="autoStyle"></select></span><span class="pair"><label for="autoDensity">양</label><select id="autoDensity"></select></span></div>
+      <div class="opts">
+        <label class="switch"><input type="checkbox" id="autoSfx" checked>효과음</label>
+        <label class="switch"><input type="checkbox" id="autoZoomFx" checked>줌 인·아웃</label>
+        <label class="switch" title="자막에 강조가 없으면 핵심 키워드를 먼저 찾아 색을 넣습니다"><input type="checkbox" id="autoEm" checked>자막 핵심 강조</label>
+      </div>
+      <div class="row"><button class="btn sm primary" id="btnAutoEdit">자동 효과 넣기</button><button class="btn sm ghost" id="btnAutoClear">자동으로 넣은 것 지우기</button></div>
+      <p class="hint" id="autoNote">자막의 강조 단어·목록("첫 번째")·반전·주제 전환에 효과음과 줌을 넣고, 긴 장면은 천천히 줌 인합니다. 직접 넣은 효과는 건드리지 않습니다.</p>
+    </div>
     <label class="switch" title="컷마다 화면을 살짝 번갈아 키워 점프컷을 숨깁니다"><input type="checkbox" id="fxAutoZoom">자동 줌 (점프컷 숨기기)</label>
     <div class="field"><span class="pair grow"><label for="fxAutoScale">배율</label><input type="range" id="fxAutoScale" min="105" max="135" step="1" value="112"><span class="mono small" id="fxAutoScaleVal">1.12×</span></span></div>
     <h3 class="sh">색 보정</h3>
@@ -579,11 +620,14 @@ details.sect > :not(summary){margin-bottom:8px}
     <div class="field"><span class="pair grow"><label for="fxContrast">대비</label><input type="range" id="fxContrast" min="-50" max="50" step="1" value="0" title="더블클릭: 0으로"></span></div>
     <div class="field"><span class="pair grow"><label for="fxSat">채도</label><input type="range" id="fxSat" min="-50" max="50" step="1" value="0" title="더블클릭: 0으로"></span></div>
     <div class="field"><span class="muted small" id="fxAdjustVal">원본 그대로</span><button class="btn sm ghost" id="btnAdjustReset">초기화</button></div>
+    <h3 class="sh">줌 효과</h3>
+    <div class="field"><select id="fxZoomKind" aria-label="줌 종류"></select><select id="fxZoomRange" aria-label="줌 범위"><option value="2">재생 위치부터 2초</option><option value="4">재생 위치부터 4초</option><option value="seg">현재 구간 전체</option></select></div>
+    <div class="field"><span class="pair grow"><label for="fxZoomScale">배율</label><input type="range" id="fxZoomScale" min="105" max="200" step="5" value="120"><span class="mono small" id="fxZoomScaleVal">1.20×</span></span></div>
+    <div class="field"><select id="fxZoomAnchor" aria-label="줌 중심"></select><select id="fxZoomEase" aria-label="전환" title="고정 확대일 때 들어가고 나오는 시간"><option value="0">즉시</option><option value="0.3" selected>부드럽게 0.3s</option><option value="0.6">부드럽게 0.6s</option></select><button class="btn sm primary" id="btnZoomAdd">줌 넣기</button></div>
+    <ul class="fxlist" id="zoomList"></ul>
+    <p class="hint">타임라인의 <b>효과</b> 줄에서 끌어 옮기고 양끝으로 길이를 바꿉니다.</p>
     <details class="sect">
-      <summary>구간 줌 · 페이드 · 전환</summary>
-      <div class="field"><span class="pair grow"><label for="fxZoomScale">구간 줌</label><input type="range" id="fxZoomScale" min="105" max="200" step="5" value="125"><span class="mono small" id="fxZoomScaleVal">1.25×</span></span></div>
-      <div class="field"><select id="fxZoomAnchor" aria-label="줌 중심"></select><select id="fxZoomEase" aria-label="전환"><option value="0">즉시</option><option value="0.3">부드럽게 0.3s</option><option value="0.6">부드럽게 0.6s</option></select><button class="btn sm primary" id="btnZoomAdd">현재 구간에 줌</button></div>
-      <ul class="fxlist" id="zoomList"></ul>
+      <summary>페이드 · 전환</summary>
       <div class="field"><span class="pair"><label for="fxFadeIn">페이드 인</label><input type="number" id="fxFadeIn" min="0" max="5" step="0.5" value="0"><span class="muted small">초</span></span><span class="pair"><label for="fxFadeOut">아웃</label><input type="number" id="fxFadeOut" min="0" max="5" step="0.5" value="0"><span class="muted small">초</span></span></div>
       <div class="field"><span class="pair"><label for="fxTransition">컷 전환</label><select id="fxTransition"><option value="none">없음</option><option value="dissolve">디졸브</option></select></span><span class="pair"><input type="number" id="fxTransDur" min="0.1" max="1" step="0.1" value="0.3" aria-label="전환 길이"><span class="muted small">초</span></span></div>
     </details>

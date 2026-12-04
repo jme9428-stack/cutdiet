@@ -2,6 +2,7 @@ import { initTranscribe } from './transcribe.js';
 import { initDecorate, makeCompositor, preloadFonts } from './decorate.js';
 import { initInspector } from './inspector.js';
 import { defaultFx, defaultTracks, fxActive, fxToJSON, fxFromJSON, mixSfxInto, liveFx, layerCount } from './fxlogic.js';
+import { stripEm } from './emtext.js';
 import { HOP, clamp, PRESETS, detectSegments, suggestThreshold, keepRanges, intersectRanges, rangesDuration, keptDuration, applySpan, countRemoveRuns, outTime, sourceTimeAtOutput, segIndexAt, fmtClock, ytStamp, tcFromSeconds, buildEDL, buildFCPXML, buildFFmpeg, chapterLines, validateChapters, pickThumbnailTimes, mixBgmInto, buildZip, assembleBlob, accumulateEnergy, energyToDb, demoEnvelope } from './cutlogic.js';
 const LS_PREFIX = 'cutdiet:v1:';
 const HEAVY_LIMIT = 3600; // seconds: above this only light features
@@ -299,7 +300,7 @@ els.btnReanalyze.addEventListener('click', () => { if (!state.env) return; pushU
 const undo = { stack: [], redo: [] };
 function snapshot() {
   return { json: JSON.stringify({ segments: state.segments, chapters: state.chapters, dirty: state.dirty }),
-    clips: { ov: state.fx.overlays.map(o => ({ ref: o, s: o.s, e: o.e, layer: o.layer || 0 })), sfx: state.fx.sfx.map(x => ({ ref: x, t: x.t })), caps: (captionsOf() || []).map(l => ({ ref: l, s: l.s, e: l.e })), bgmStart: state.bgm.start || 0 } };
+    clips: { ov: state.fx.overlays.map(o => ({ ref: o, s: o.s, e: o.e, layer: o.layer || 0 })), sfx: state.fx.sfx.map(x => ({ ref: x, t: x.t })), zooms: state.fx.zooms.map(z => ({ ref: z, s: z.s, e: z.e, scale: z.scale, kind: z.kind })), caps: (captionsOf() || []).map(l => ({ ref: l, s: l.s, e: l.e })), bgmStart: state.bgm.start || 0 } };
 }
 // put clips back where they were; ones deleted on the timeline since then come back, everything added later stays
 function restoreClips(c) {
@@ -310,6 +311,7 @@ function restoreClips(c) {
     for (let k = list.length - 1; k >= 0; k--) { const r = list[k]; if (r._tlAdded && !refs.has(r)) { list.splice(k, 1); delete r._tlAdded; r._tlDeleted = true; } }
   };
   back(state.fx.overlays, c.ov); back(state.fx.sfx, c.sfx); state.fx.overlays.sort((x, y) => x.s - y.s); state.fx.sfx.sort((x, y) => x.t - y.t);
+  if (c.zooms) { back(state.fx.zooms, c.zooms); state.fx.zooms.sort((x, y) => x.s - y.s); }
   const lines = captionsOf() || []; back(lines, c.caps); lines.sort((x, y) => x.s - y.s); if (trApi) trApi.refresh();
   state.bgm.start = c.bgmStart; if (decor) { decor.renderLists(); decor.previewTick(false); }
 }
@@ -598,9 +600,12 @@ document.addEventListener('keydown', e => {
 // Lanes, top to bottom like CapCut: ruler · 자막 · 텍스트/이미지 layers (top layer first) · NG 후보 · 영상(파형·컷) · 효과음 · 음악 · 챕터
 // Clips on the 자막/텍스트·이미지/효과음/음악 lanes can be dragged (move) and trimmed at their edges; overlays move between layers.
 const RULER = 18, MARKS = 16;
-const LANE_H = { cap: 24, ov: 22, cand: 14, sfx: 20, bgm: 24 };
-const CLIP_COLORS = { cap: '#C65A3C', text: '#7D55C7', image: '#2A8A96', sfx: '#3C7FD0', bgm: '#1E6A9E' };
-const CAND_COLORS = { filler: '#E0A030', stutter: '#E5533D', repeat: '#C2185B', mumble: '#8592A3', short: '#8592A3' };
+const LANE_H = { cap: 24, ov: 22, zoom: 18, cand: 14, sfx: 20, bgm: 24 };
+const CLIP_COLORS = { cap: '#C65A3C', text: '#7D55C7', image: '#2A8A96', zoom: '#B7791F', sfx: '#3C7FD0', bgm: '#1E6A9E' };
+const CAND_COLORS = { filler: '#E0A030', stutter: '#E5533D', repeat: '#C2185B', mumble: '#8592A3', short: '#8592A3', gap: '#3E9C8C' };
+const CAND_NAMES = { filler: '추임새', stutter: '버벅임', repeat: '다시 말한 NG', mumble: '웅얼거림', short: '짧은 소리', gap: '말 없는 구간' };
+const ZOOM_SHORT = { punch: '펀치 줌', in: '줌 인', out: '줌 아웃', hold: '고정 확대' };
+const CLIP_LANES = ['cap', 'ov', 'zoom', 'sfx', 'bgm'];
 const candList = () => (trApi && trApi.getCands ? trApi.getCands() : []);
 const tracks = () => state.fx.tracks || (state.fx.tracks = defaultTracks());
 const isLocked = key => tracks().locked.includes(key);
@@ -609,6 +614,7 @@ function laneLayout() {
   const add = (key, kind, h, extra) => { L.push({ key, kind, y, h, ...extra }); y += h; };
   add('cap', 'cap', LANE_H.cap);
   for (let r = rows - 1; r >= 0; r--) add('ov' + r, 'ov', LANE_H.ov, { layer: r });
+  add('zoom', 'zoom', LANE_H.zoom);
   if (candList().length) add('cand', 'cand', LANE_H.cand);
   add('main', 'main', window.innerWidth < 720 ? 70 : 92);
   add('sfx', 'sfx', LANE_H.sfx); add('bgm', 'bgm', LANE_H.bgm); add('marks', 'marks', MARKS);
@@ -628,8 +634,9 @@ function bgmSpan() {
 }
 // clips on a lane: [{kind, ref, s, e, label, color}]
 function laneClips(l) {
-  if (l.kind === 'cap') return (captionsOf() || []).map(line => ({ kind: 'cap', ref: line, s: line.s, e: line.e, label: line.text, color: CLIP_COLORS.cap }));
+  if (l.kind === 'cap') return (captionsOf() || []).map(line => ({ kind: 'cap', ref: line, s: line.s, e: line.e, label: stripEm(line.text), color: CLIP_COLORS.cap }));
   if (l.kind === 'ov') return state.fx.overlays.filter(o => (o.layer || 0) === l.layer).map(o => ({ kind: 'ov', ref: o, s: o.s, e: o.e, label: (o.type === 'image' ? '🖼 ' : 'T ') + (o.name || o.text || ''), color: o.type === 'image' ? CLIP_COLORS.image : CLIP_COLORS.text }));
+  if (l.kind === 'zoom') return state.fx.zooms.map(z => ({ kind: 'zoom', ref: z, s: z.s, e: z.e, label: `${z.kind === 'in' ? '↗' : z.kind === 'out' ? '↙' : '⤢'} ${ZOOM_SHORT[z.kind || 'hold'] || '줌'} ${(z.scale || 1.2).toFixed(2)}×${z.auto ? ' · 자동' : ''}`, color: CLIP_COLORS.zoom }));
   if (l.kind === 'sfx') return state.fx.sfx.map(s => { const b = decor && decor.getSfxBuf(s); const d = b && b.data ? b.data.length / (b.sr || 48000) : 0.4; return { kind: 'sfx', ref: s, s: s.t, e: s.t + Math.max(0.15, d), label: s.name || s.kind, color: CLIP_COLORS.sfx }; });
   if (l.kind === 'bgm') { const sp = bgmSpan(); return sp ? [{ kind: 'bgm', ref: state.bgm, s: sp.s, e: sp.e, label: '♫ ' + (state.bgm.name || '배경음악'), color: CLIP_COLORS.bgm }] : []; }
   if (l.kind === 'cand') return candList().map(c => ({ kind: 'cand', ref: c, s: c.s, e: c.e, label: '', color: CAND_COLORS[c.kind] || CAND_COLORS.repeat }));
@@ -677,13 +684,12 @@ function drawTimeline() {
   }
   ctx.strokeStyle = C.lineStrong; ctx.lineWidth = 1;
   for (let i = 1; i < state.segments.length; i++) { const x = Math.round((state.segments[i].s - t0) * pps) + .5; if (x < 0 || x > W) continue; ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom); ctx.stroke(); }
-  for (const z of state.fx.zooms) { const x0 = (z.s - t0) * pps, x1 = (z.e - t0) * pps; if (x1 < 0 || x0 > W) continue; ctx.fillStyle = C.accent; ctx.globalAlpha = .8; ctx.fillRect(Math.max(0, x0), top + 2, Math.min(W, x1) - Math.max(0, x0), 3); ctx.globalAlpha = 1; }
   // ---- clip lanes ----
   ctx.font = '10.5px ' + cssVar('--font-body'); ctx.textBaseline = 'middle';
   for (const l of lay.L) {
     if (l.kind === 'main' || l.kind === 'marks') continue;
     const clips = laneClips(l); const dim = laneDimmed(l);
-    if (!clips.length && l.kind !== 'cand') { ctx.fillStyle = C.muted; ctx.globalAlpha = 0.7; ctx.textAlign = 'left'; ctx.fillText({ cap: '자막 없음 · 왼쪽 자막에서 만들거나 SRT 불러오기', ov: '텍스트·이미지 없음 · 왼쪽 텍스트에서 추가', sfx: '효과음 없음 · 왼쪽 오디오에서 추가', bgm: '음악 없음 · 왼쪽 오디오에서 넣으면 여기서 위치를 옮길 수 있습니다' }[l.kind], 8, l.y + l.h / 2); ctx.globalAlpha = 1; continue; }
+    if (!clips.length && l.kind !== 'cand') { ctx.fillStyle = C.muted; ctx.globalAlpha = 0.7; ctx.textAlign = 'left'; ctx.fillText({ cap: '자막 없음 · 여기를 더블클릭하면 그 위치에 자막 추가 (왼쪽 ＋도 됨) · 자동 자막은 왼쪽 자막 탭', ov: '텍스트·이미지 없음 · 왼쪽 텍스트에서 추가', zoom: '줌 효과 없음 · 효과 탭에서 넣거나 "자동 효과 넣기"', sfx: '효과음 없음 · 왼쪽 오디오에서 추가', bgm: '음악 없음 · 왼쪽 오디오에서 넣으면 여기서 위치를 옮길 수 있습니다' }[l.kind], 8, l.y + l.h / 2); ctx.globalAlpha = 1; continue; }
     for (const c of clips) {
       const x0 = (c.s - t0) * pps, x1 = (c.e - t0) * pps; if (x1 < -2 || x0 > W + 2) continue;
       const x = Math.max(-4, x0), w = Math.max(3, Math.min(W + 4, x1) - x); const y = l.y + 2, hh = l.h - 4;
@@ -711,11 +717,12 @@ function drawTimeline() {
   if (inspApi) inspApi.render();
 }
 // ---- track headers (DOM column left of the canvas): eye / lock / speaker ----
-const HEAD_INFO = { cap: ['T', '자막'], ov: ['▣', '레이어'], cand: ['!', 'NG 후보'], main: ['▶', '영상'], sfx: ['♪', '효과음'], bgm: ['♫', '음악'] };
+const HEAD_INFO = { cap: ['T', '자막'], ov: ['▣', '레이어'], zoom: ['⤢', '효과'], cand: ['!', 'NG 후보'], main: ['▶', '영상'], sfx: ['♪', '효과음'], bgm: ['♫', '음악'] };
 let headSig = '';
 function headButtons(l) {
   const t = tracks(); const lock = `<button class="th-btn" data-act="lock" data-key="${l.key}" aria-pressed="${isLocked(l.key)}" title="${isLocked(l.key) ? '잠금 풀기' : '잠그기 (실수로 옮기지 않게)'}">${isLocked(l.key) ? '🔒' : '🔓'}</button>`;
-  if (l.kind === 'cap') return `<button class="th-btn" data-act="eye" data-key="cap" aria-pressed="${!state.fx.subs.burn}" title="${state.fx.subs.burn ? '자막을 영상에서 숨기기 (굽기 끄기)' : '자막을 영상에 보이기 (굽기 켜기)'}">${state.fx.subs.burn ? '👁' : '🚫'}</button>` + lock;
+  if (l.kind === 'zoom') return lock;
+  if (l.kind === 'cap') return `<button class="th-btn" data-act="add" data-key="cap" title="재생 위치에 자막 추가 (자막 줄 빈 곳을 더블클릭해도 됩니다)">＋</button><button class="th-btn" data-act="eye" data-key="cap" aria-pressed="${!state.fx.subs.burn}" title="${state.fx.subs.burn ? '자막을 영상에서 숨기기 (굽기 끄기)' : '자막을 영상에 보이기 (굽기 켜기)'}">${state.fx.subs.burn ? '👁' : '🚫'}</button>` + lock;
   if (l.kind === 'ov') { const hid = t.hidden.includes(l.key); return `<button class="th-btn" data-act="eye" data-key="${l.key}" aria-pressed="${hid}" title="${hid ? '이 레이어 보이기' : '이 레이어 숨기기'}">${hid ? '🚫' : '👁'}</button>` + lock; }
   if (l.kind === 'main') return `<button class="th-btn" data-act="mute" data-key="orig" aria-pressed="${t.origMuted}" title="${t.origMuted ? '원본 소리 켜기' : '원본 소리 끄기 (음악·효과음만 남김)'}">${t.origMuted ? '🔇' : '🔊'}</button>` + lock;
   if (l.kind === 'sfx') return `<button class="th-btn" data-act="mute" data-key="sfx" aria-pressed="${t.sfxMuted}" title="${t.sfxMuted ? '효과음 켜기' : '효과음 모두 끄기'}">${t.sfxMuted ? '🔇' : '🔊'}</button>` + lock;
@@ -733,8 +740,9 @@ function renderTrackHeads(lay) {
 }
 function toggleTrack(act, key) {
   const t = tracks();
+  if (act === 'add' && key === 'cap') { addCaptionFromTimeline(state.cur); return; }
   if (act === 'lock') { t.locked = t.locked.includes(key) ? t.locked.filter(k => k !== key) : [...t.locked, key]; toast(t.locked.includes(key) ? '트랙을 잠갔습니다' : '잠금을 풀었습니다', 1000); }
-  else if (act === 'eye' && key === 'cap') { state.fx.subs.burn = !state.fx.subs.burn; if (decor) decor.syncUI(); toast(state.fx.subs.burn ? '자막을 영상에 굽습니다' : '자막을 영상에서 숨겼습니다 (SRT는 그대로)', 1600); }
+  else if (act === 'eye' && key === 'cap') { state.fx.subs.burn = !state.fx.subs.burn; state.fx.subs.burnTouched = true; if (decor) decor.syncUI(); toast(state.fx.subs.burn ? '자막을 영상에 굽습니다' : '자막을 영상에서 숨겼습니다 (SRT는 그대로)', 1600); }
   else if (act === 'eye') { t.hidden = t.hidden.includes(key) ? t.hidden.filter(k => k !== key) : [...t.hidden, key]; toast(t.hidden.includes(key) ? '이 레이어를 숨겼습니다 (미리보기·내보내기 모두)' : '레이어를 다시 보입니다', 1600); }
   else if (act === 'mute') { const k = key + 'Muted'; t[k] = !t[k]; if (key === 'orig') setVolume(els.video.volume, userMuted); if (key === 'bgm') syncBgmPreview(isPlaying()); toast(t[k] ? { orig: '원본 소리를 껐습니다 (내보내기에도 적용)', sfx: '효과음을 껐습니다', bgm: '음악을 껐습니다' }[key] : '소리를 다시 켰습니다', 1600); }
   headSig = ''; autosave(); drawTimeline(); if (decor) { decor.renderLists(); decor.previewTick(false); }
@@ -743,7 +751,7 @@ if (els.tlHeads) els.tlHeads.addEventListener('click', e => { const b = e.target
 function updateCandHud() {
   const hud = els.hudCand; if (!hud) return; const t = state.cur;
   const c = candList().find(c => t >= c.s && t < c.e);
-  const txt = c ? `NG 후보 · ${{ filler: '추임새', stutter: '버벅임', repeat: '다시 말한 NG', mumble: '웅얼거림', short: '짧은 소리' }[c.kind] || ''}${c.on ? ' (삭제 예정)' : ''}` : '';
+  const txt = c ? `NG 후보 · ${CAND_NAMES[c.kind] || ''}${c.on ? ' (삭제 예정)' : ''}` : '';
   if (hud.textContent !== txt) { hud.textContent = txt; hud.hidden = !txt; if (c) hud.style.background = CAND_COLORS[c.kind] || ''; }
 }
 function followPlayhead() { const { vis, t0 } = timelineGeometry(); if (state.cur < t0 || state.cur > t0 + vis) state.scroll = clamp(state.cur - vis * 0.15, 0, Math.max(0, state.duration - vis)); }
@@ -755,11 +763,20 @@ function laneAt(y) { const lay = laneLayout(); return lay.L.find(l => y >= l.y &
 function boundaryNear(x) { const { t0, pps } = timelineGeometry(); for (let i = 1; i < state.segments.length; i++) { const bx = (state.segments[i].s - t0) * pps; if (Math.abs(bx - x) <= 6) return i; } return null; }
 function clipAt(l, x) { if (!l) return null; const { t0, pps } = timelineGeometry(); const cs = laneClips(l); for (let i = cs.length - 1; i >= 0; i--) { const c = cs[i]; const x0 = (c.s - t0) * pps, x1 = Math.max(x0 + 3, (c.e - t0) * pps); if (x >= x0 - 3 && x <= x1 + 3) return { ...c, x0, x1 }; } return null; }
 function selectClip(c) { state.selClip = c ? { kind: c.kind, ref: c.ref } : null; if (decor && decor.selectOverlay) decor.selectOverlay(c && c.kind === 'ov' ? c.ref.id : null); drawTimeline(); }
+// Add a caption from the timeline (caption lane double-click / ＋): selected, with its text ready to type in the inspector
+function addCaptionFromTimeline(t) {
+  if (!trApi || !trApi.addCaption) return; if (isLocked('cap')) { toast('자막 트랙이 잠겨 있습니다'); return; }
+  const line = trApi.addCaption(t, { focus: false }); if (!line) return;
+  selectClip({ kind: 'cap', ref: line }); if (inspApi) inspApi.render(true);
+  const ta = document.querySelector('#insClip textarea[data-f="text"]'); if (ta) { ta.focus(); ta.select(); }
+  toast('자막을 추가했습니다 · 오른쪽에 글자를 입력하세요 (Enter로 확정)', 2200);
+}
 // move/trim a clip; times are source seconds. Captions may not overlap their neighbours (one caption at a time on screen).
 function setClipTime(c, s, e, layer) {
   const r = c.ref;
   if (c.kind === 'cap') { const lines = captionsOf() || []; const others = lines.filter(l => l !== r); const prev = others.filter(l => l.e <= r.s + 0.001).pop(), next = others.find(l => l.s >= r.e - 0.001); const lo = prev ? prev.e : 0, hi = next ? next.s : state.duration; const len = e - s; if (s < lo) { s = lo; if (c.mode === 'move') e = s + len; } if (e > hi) { e = hi; if (c.mode === 'move') s = Math.max(lo, e - len); } r.s = s; r.e = Math.max(s + 0.1, e); r.edited = true; }
   else if (c.kind === 'ov') { r.s = s; r.e = Math.max(s + 0.1, e); if (layer != null) r.layer = layer; }
+  else if (c.kind === 'zoom') { const others = state.fx.zooms.filter(z => z !== r); const prev = others.filter(z => z.e <= r.s + 0.001).pop(), next = others.find(z => z.s >= r.e - 0.001); const lo = prev ? prev.e : 0, hi = next ? next.s : state.duration; const len = e - s; if (s < lo) { s = lo; if (c.mode === 'move') e = s + len; } if (e > hi) { e = hi; if (c.mode === 'move') s = Math.max(lo, e - len); } r.s = s; r.e = Math.max(s + 0.2, e); }
   else if (c.kind === 'sfx') r.t = s;
   else if (c.kind === 'bgm') r.start = s;
 }
@@ -772,12 +789,12 @@ els.tl.addEventListener('pointerdown', e => {
     if (b != null) { pushUndo(); pointer = { mode: 'boundary', idx: b }; } else { pointer = { mode: 'scrub' }; seek(t); } return;
   }
   if (l && l.kind === 'cand') { const c = clipAt(l, x); if (c) { pointer = { mode: 'none' }; seek(Math.max(0, c.s - 0.3)); return; } }
-  if (l && ['cap', 'ov', 'sfx', 'bgm'].includes(l.kind)) {
+  if (l && CLIP_LANES.includes(l.kind)) {
     const c = clipAt(l, x);
     if (c) {
       selectClip(c);
       if (isLocked(l.key)) { toast('잠긴 트랙입니다. 왼쪽 자물쇠를 누르면 편집할 수 있습니다', 2000); pointer = { mode: 'none' }; return; }
-      const edge = c.kind === 'cap' || c.kind === 'ov' ? (Math.abs(x - c.x0) <= 6 && c.x1 - c.x0 > 14 ? 'trimL' : Math.abs(x - c.x1) <= 6 && c.x1 - c.x0 > 14 ? 'trimR' : 'move') : 'move';
+      const edge = c.kind === 'cap' || c.kind === 'ov' || c.kind === 'zoom' ? (Math.abs(x - c.x0) <= 6 && c.x1 - c.x0 > 14 ? 'trimL' : Math.abs(x - c.x1) <= 6 && c.x1 - c.x0 > 14 ? 'trimR' : 'move') : 'move';
       pushUndo(); pointer = { mode: 'clip', clip: { ...c, mode: edge }, tStart: t, yStart: y, orig: { s: c.s, e: c.e }, moved: false }; return;
     }
     selectClip(null);
@@ -802,7 +819,7 @@ els.tl.addEventListener('pointermove', e => {
   state.hoverT = t; const l = y < RULER ? null : laneAt(y);
   let cur = '';
   if (l && l.kind === 'main' && !isLocked('main') && boundaryNear(x) != null) cur = 'col-resize';
-  else if (l && ['cap', 'ov', 'sfx', 'bgm', 'cand'].includes(l.kind)) { const c = clipAt(l, x); if (c) cur = l.kind === 'cand' ? 'pointer' : isLocked(l.key) ? 'not-allowed' : (c.kind === 'cap' || c.kind === 'ov') && c.x1 - c.x0 > 14 && (Math.abs(x - c.x0) <= 6 || Math.abs(x - c.x1) <= 6) ? 'ew-resize' : 'grab'; }
+  else if (l && (CLIP_LANES.includes(l.kind) || l.kind === 'cand')) { const c = clipAt(l, x); if (!c && l.kind === 'cap' && !isLocked('cap')) cur = 'copy'; if (c) cur = l.kind === 'cand' ? 'pointer' : isLocked(l.key) ? 'not-allowed' : (c.kind === 'cap' || c.kind === 'ov' || c.kind === 'zoom') && c.x1 - c.x0 > 14 && (Math.abs(x - c.x0) <= 6 || Math.abs(x - c.x1) <= 6) ? 'ew-resize' : 'grab'; }
   els.tl.style.cursor = cur; drawTimeline();
 });
 function endPointer() {
@@ -814,6 +831,7 @@ function endPointer() {
   if (k === 'cap') { (captionsOf() || []).sort((a, b) => a.s - b.s); if (trApi) trApi.refresh(); }
   if (k === 'ov') { const o = p.clip.ref; if (state.fx.overlays.some(x => x !== o && (x.layer || 0) === (o.layer || 0) && x.s < o.e && x.e > o.s)) o.layer = layerCount(state.fx.overlays); state.fx.overlays.sort((a, b) => a.s - b.s); compactLayers(); if (decor) decor.renderLists(); toast(`${fmtClock(o.s)}–${fmtClock(o.e)} · 레이어 ${(o.layer || 0) + 1}`, 1200); }
   if (k === 'sfx') state.fx.sfx.sort((a, b) => a.t - b.t);
+  if (k === 'zoom') { state.fx.zooms.sort((a, b) => a.s - b.s); p.clip.ref.auto = false; if (decor) decor.renderLists(); }
   if (k === 'bgm') { syncBgmPreview(isPlaying()); toast(`음악이 ${fmtClock(state.bgm.start)}(편집 후 ${fmtClock(outTime(state.segments, state.bgm.start))})부터 나옵니다`, 2000); }
   autosave(); drawTimeline(); if (decor) decor.previewTick(false);
 }
@@ -824,7 +842,9 @@ els.tl.addEventListener('pointerleave', () => { state.hoverT = null; els.tl.styl
 els.tl.addEventListener('dblclick', e => {
   if (!state.duration) return; const { x, y, t } = eventTime(e); const l = y < RULER ? null : laneAt(y);
   if (l && l.kind === 'main') { if (boundaryNear(x) != null) return; toggleSegmentAt(t); return; }
-  const c = clipAt(l, x); if (!c) return;
+  const c = clipAt(l, x);
+  if (!c && l && l.kind === 'cap') { addCaptionFromTimeline(t); return; }
+  if (!c) return;
   if (c.kind === 'cand' && trApi) trApi.toggleCand(c.ref);
   else if (c.kind === 'cap' && trApi) trApi.focusCaption(c.ref);
   else if (c.kind === 'ov' && c.ref.type === 'text') { const v = prompt('텍스트 수정', c.ref.text); if (v != null && v.trim()) { c.ref.text = v.trim(); c.ref.name = c.ref.text.slice(0, 20); autosave(); if (decor) { decor.renderLists(); decor.previewTick(false); } drawTimeline(); } }
@@ -833,6 +853,7 @@ els.tl.addEventListener('dblclick', e => {
 function deleteSelectedClip() {
   const c = state.selClip; if (!c) return false;
   const lane = c.kind === 'ov' ? 'ov' + (c.ref.layer || 0) : c.kind; if (isLocked(lane)) { toast('잠긴 트랙입니다'); return true; }
+  if (c.kind === 'zoom') { pushUndo(); const i = state.fx.zooms.indexOf(c.ref); if (i >= 0) state.fx.zooms.splice(i, 1); c.ref._tlDeleted = true; state.selClip = null; autosave(); if (decor) { decor.renderLists(); decor.previewTick(false); } drawTimeline(); toast('줌 효과를 지웠습니다 (Ctrl+Z로 되돌리기)', 1500); return true; }
   pushUndo(); c.ref._tlDeleted = true;
   if (c.kind === 'cap') { const lines = captionsOf() || []; const i = lines.indexOf(c.ref); if (i >= 0) lines.splice(i, 1); if (trApi) trApi.refresh(); }
   else if (c.kind === 'ov') { const i = state.fx.overlays.indexOf(c.ref); if (i >= 0) state.fx.overlays.splice(i, 1); compactLayers(); if (decor) decor.renderLists(); }
@@ -1316,15 +1337,19 @@ bootDemo();
 // ===================== AI (in-browser transcription) =====================
 function markSpans(spans, keep = false) { if (!spans.length) return 0; pushUndo(); state.activity.aiApplied += spans.length; let segs = state.segments; for (const sp of spans) segs = applySpan(segs, clamp(sp.s, 0, state.duration), clamp(sp.e, 0, state.duration), keep); state.segments = segs; markDirty(); refreshAll(); return spans.length; }
 const tr = initTranscribe({ state, HOP, pushUndo, toast, saveFile, copyText, outTime, keptDuration, fmtClock, baseName, seek, sleep, nextFrame, markSpans, heavyReason, escapeHtml, accumulateEnergy, autosave,
-  play: () => { if (els.video.paused) togglePlay(); }, previewSpan, showTab, candsChanged: () => drawTimeline(), captionsChanged: () => { if (decor) { decor.renderLists(); decor.previewTick(false); } } });
+  play: () => { if (els.video.paused) togglePlay(); }, previewSpan, showTab, candsChanged: () => drawTimeline(), captionsChanged: () => { if (decor) { decor.renderLists(); decor.previewTick(false); } drawTimeline(); },
+  // captions show on the video as soon as there are any (like CapCut), unless the user turned them off themselves
+  ensureBurn: () => { const sub = state.fx.subs; if (sub.burn || sub.burnTouched) return; sub.burn = true; if (decor) decor.syncUI(); headSig = ''; toast('자막을 영상에 표시합니다 · 끄려면 타임라인 자막 줄의 👁', 2600); } });
 if (tr && tr.getLines) captionsOf = tr.getLines;
 trApi = tr;
 
-decor = initDecorate({ state, els, toast, fmtClock, seek, refreshAll, autosave, keepRanges, keptDuration, outTime, segIndexAt, escapeHtml, captionsOf: () => captionsOf(), captionsChanged: () => { if (tr && tr.refresh) tr.refresh(); drawTimeline(); }, selectionChanged: c => { state.selClip = c && c.ref ? c : null; drawTimeline(); } });
+decor = initDecorate({ state, els, toast, fmtClock, seek, refreshAll, autosave, keepRanges, keptDuration, outTime, segIndexAt, escapeHtml, captionsOf: () => captionsOf(), pushUndo, selectClip: c => selectClip(c),
+  autoEmphasize: () => (tr && tr.autoEmphasize ? tr.autoEmphasize() : 0), getWords: () => (tr && tr.getWords ? tr.getWords() : []), captionsChanged: () => { if (tr && tr.refresh) tr.refresh(); drawTimeline(); }, selectionChanged: c => { state.selClip = c && c.ref ? c : null; drawTimeline(); } });
 // right-hand inspector: properties of the selected clip
 inspApi = initInspector({ state, fmtClock, escapeHtml, toast, showTab, seek, captionsOf: () => captionsOf(),
   play: () => { if (els.video.paused) togglePlay(); }, split: () => splitAt(state.cur), del: () => deleteSelectedClip(), select: c => selectClip(c),
-  changed: (c, typing) => { autosave(); if (c.kind === 'cap' && trApi) { if (!typing) (captionsOf() || []).sort((a, b) => a.s - b.s); trApi.refresh(); } if (decor) { decor.renderLists(); decor.previewTick(false); } if (c.kind === 'bgm') syncBgmPreview(isPlaying()); drawTimeline(); } });
+  emphasize: (raw, a, b, level) => (tr && tr.emphasizeSelection ? tr.emphasizeSelection(raw, a, b, level) : null), pushUndo,
+  changed: (c, typing) => { autosave(); if (c.kind === 'cap' && trApi) { if (typing && trApi.refreshLine) trApi.refreshLine(c.ref); else { (captionsOf() || []).sort((a, b) => a.s - b.s); trApi.refresh(); } } if (c.kind === 'zoom') state.fx.zooms.sort((a, b) => a.s - b.s); if (decor) { decor.renderLists(); decor.previewTick(false); } if (c.kind === 'bgm') syncBgmPreview(isPlaying()); drawTimeline(); } });
 document.getElementById('btnTopExport').addEventListener('click', () => openExportDialog());
 
 // ===================== EXPORT DIALOG (CapCut style) =====================
@@ -1387,6 +1412,7 @@ window.cutdiet = {
   keptDuration, countRemoveRuns, keepRanges, outTime, chapterLines, buildZip, showTab, seek, refreshAll, renderBlockReason, shortsBlockReason, heavyReason, loadBgm, clearBgm, resetShortsRange,
   notice, escapeHtml, fsAccess, updateRenderAvailability, pickThumbnailTimes: (count = 12) => pickThumbnailTimes(state.env, HOP, state.segments, count), captionsOf: () => captionsOf(),
   undoDepth: () => undo.stack.length,
+  tr: () => trApi, decor: () => decor,
   actions: { play: togglePlay, rev: () => setShuttle(-1), stop: () => setShuttle(0), fwd: () => setShuttle(1), toggle: () => toggleSegmentAt(state.cur), split: () => splitAt(state.cur), trimL: () => trimDelete('left'), trimR: () => trimDelete('right'), del: () => { if (!deleteSelectedClip()) deleteCurrent(); }, chapter: () => addChapterAt(state.cur), undo: doUndo, redo: doRedo, prevCut: () => jumpCut(-1), nextCut: () => jumpCut(1), home: () => seek(0), end: () => seek(state.duration), back1: () => seek(state.cur - 1), fwd1: () => seek(state.cur + 1), frameBack: () => seek(state.cur - 1 / (state.fps || 30)), frameFwd: () => seek(state.cur + 1 / (state.fps || 30)), markIn: () => setMark('in', state.cur), markOut: () => setMark('out', state.cur), fullscreen: toggleFullscreen },
 };
 document.dispatchEvent(new CustomEvent('cutdiet:ready'));

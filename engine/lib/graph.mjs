@@ -28,7 +28,10 @@ export function zoomExprs(fx, ranges) {
   let z = '1', x = '0.5', y = '0.5';
   const pieces = [];
   for (const zm of zooms) {
-    const ease = zm.ease || 0; const k = ease > 0 ? `clip(min((it-${f3(zm.s)})/${f3(ease)},(${f3(zm.e)}-it)/${f3(ease)}),0,1)` : '1';
+    // same curve as zoomK() in fxlogic.js: in = smoothstep up, out = smoothstep down, punch/hold = ramp at both ends
+    const d = Math.max(0.01, zm.e - zm.s); const p = `clip((it-${f3(zm.s)})/${f3(d)},0,1)`; const sm = `(${p}*${p}*(3-2*${p}))`;
+    const ease = zm.kind === 'punch' ? Math.min(0.08, d / 4) : (zm.ease || 0);
+    const k = zm.kind === 'in' ? sm : zm.kind === 'out' ? `(1-${sm})` : ease > 0 ? `clip(min((it-${f3(zm.s)})/${f3(ease)},(${f3(zm.e)}-it)/${f3(ease)}),0,1)` : '1';
     pieces.push({ s: zm.s, e: zm.e, z: `(1+${f3((zm.scale || 1.2) - 1)}*${k})`, x: f3(zm.ax ?? 0.5), y: f3(zm.ay ?? 0.5) });
   }
   if (auto) { const sc = f3(fx.autoZoom.scale || 1.12); ranges.forEach((r, i) => { if (i % 2 === 1 && !zooms.some(zm => zm.s < r.e && zm.e > r.s)) pieces.push({ s: r.s, e: r.e, z: sc, x: '0.5', y: '0.45' }); }); }

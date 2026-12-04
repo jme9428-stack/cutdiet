@@ -1,56 +1,85 @@
 // 꾸미기 layer: subtitle burn-in styles, zoom/fade/dissolve, color adjust, sound effects, image/text overlays.
 // The same compositor draws the live preview (over the <video>) and the rendered frames.
 // On the preview, captions and overlays can be dragged, resized (corner handle) and edited in place (double-click).
-import { SUB_PRESETS, FONT_CATALOG, fontInfo, CAPTION_ANIMS, SFX_KINDS, POS_LABELS, liveFx, freeLayer, fxActive, zoomAt, zoomSourceRect, fadeAlpha, dissolveAlpha, activeOverlays, overlayAlpha, overlayBox, textLines, LINE_FIT, captionAnim, customXY, adjustFilter, adjustActive, synthSfx, hexA } from './fxlogic.js';
+import { SUB_PRESETS, FONT_CATALOG, fontInfo, CAPTION_ANIMS, SFX_KINDS, ZOOM_KINDS, POS_LABELS, EM_DEFAULT, liveFx, freeLayer, fxActive, zoomAt, zoomSourceRect, fadeAlpha, dissolveAlpha, activeOverlays, overlayAlpha, overlayBox, textLines, LINE_FIT, captionAnim, customXY, adjustFilter, adjustActive, synthSfx, hexA, captionBasePx } from './fxlogic.js';
+import { parseEm, stripEm } from './emtext.js';
+import { planAutoEdit, AUTO_STYLES, AUTO_DENSITY } from './autoedit.js';
 
 function roundRect(ctx, x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
 export function fontSpec(style, px) { return `${style.weight || 700} ${px}px "${style.font || 'Noto Sans KR'}", "Noto Sans KR", "Apple SD Gothic Neo", "Malgun Gothic", sans-serif`; }
 
+// Rich text: a line is drawn as segments so *emphasized* words get their own color (and size, style.emScale).
+function measureLine(ctx, line, style, px) {
+  const big = (style.emScale || 1);
+  return parseEm(line).filter(p => p.t).map(p => { const fp = p.em ? Math.round(px * big) : px; ctx.font = fontSpec(style, fp); return { t: p.t, em: p.em, px: fp, w: ctx.measureText(p.t).width }; });
+}
+function lineWidth(segs) { return segs.reduce((a, g) => a + g.w, 0); }
+// one font size for the whole block; only a block wider than the frame is shrunk (no automatic wrapping)
+function richLayout(ctx, text, style, px, W) {
+  const lines = textLines(text); let segs = lines.map(l => measureLine(ctx, l, style, px));
+  const tw = Math.max(1, ...segs.map(lineWidth));
+  if (tw > W * LINE_FIT) { px = Math.max(8, Math.floor(px * (W * LINE_FIT) / tw)); segs = lines.map(l => measureLine(ctx, l, style, px)); }
+  return { px, segs, tw: Math.max(1, ...segs.map(lineWidth)) };
+}
+// paint one laid-out line centered at (cx, y): every outline first, then the fills, so outlines never cover letters
+function paintLine(ctx, segs, cx, y, style, px) {
+  const total = lineWidth(segs); ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  const colorOf = g => (g.em === 2 ? (style.em2 || EM_DEFAULT.em2) : g.em === 1 ? (style.em1 || EM_DEFAULT.em1) : (style.color || '#fff'));
+  if (style.shadow) { ctx.shadowColor = 'rgba(0,0,0,.65)'; ctx.shadowBlur = px * 0.18; ctx.shadowOffsetY = px * 0.05; }
+  if ((style.strokeW || 0) > 0 && style.stroke) {
+    let x = cx - total / 2; ctx.lineJoin = 'round'; ctx.miterLimit = 2; ctx.strokeStyle = style.stroke;
+    for (const g of segs) { ctx.font = fontSpec(style, g.px); ctx.lineWidth = g.px * style.strokeW; ctx.strokeText(g.t, x, y); x += g.w; }
+    ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+  }
+  let x = cx - total / 2;
+  for (const g of segs) { ctx.font = fontSpec(style, g.px); ctx.fillStyle = colorOf(g); ctx.fillText(g.t, x, y); x += g.w; }
+  ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+}
 // Returns the caption block's box {x, y, w, h} in canvas pixels (used for hit-testing on the preview).
-export function drawCaption(ctx, text, style, W, H, animT = Infinity) {
-  let fontPx = Math.max(10, Math.round(H * (style.size || 0.055))); ctx.font = fontSpec(style, fontPx); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  const lines = textLines(text); fontPx = fitFont(ctx, lines, style, fontPx, W); const lh = fontPx * 1.3; const total = lh * lines.length;
+// basePx: the one font size shared by all captions (captionPx); a caption too wide even then shrinks on its own.
+export function drawCaption(ctx, text, style, W, H, animT = Infinity, basePx = 0) {
+  const lay = richLayout(ctx, text, style, basePx || Math.max(10, Math.round(H * (style.size || 0.055))), W); const fontPx = lay.px;
+  const lh = fontPx * 1.3; const total = lh * lay.segs.length;
   const c = customXY(style);
   const cx = c ? c.x * W : W / 2;
   const cy = c ? c.y * H : style.pos === 'top' ? H * 0.08 + total / 2 : style.pos === 'center' ? H / 2 : H * 0.93 - total / 2;
-  const tw = Math.max(1, ...lines.map(l => ctx.measureText(l).width));
-  const box = { x: cx - tw / 2 - fontPx * 0.4, y: cy - total / 2, w: tw + fontPx * 0.8, h: total };
+  const box = { x: cx - lay.tw / 2 - fontPx * 0.4, y: cy - total / 2, w: lay.tw + fontPx * 0.8, h: total };
   const an = captionAnim(style.anim, animT); if (an.alpha <= 0) return box;
   ctx.save(); ctx.globalAlpha *= an.alpha; ctx.translate(cx, cy + an.dy * fontPx); if (an.scale !== 1) ctx.scale(an.scale, an.scale);
-  lines.forEach((ln, i) => {
-    const y = -total / 2 + lh / 2 + i * lh, x = 0;
-    if (style.box) { const w = ctx.measureText(ln).width; ctx.fillStyle = hexA(style.boxColor, style.boxAlpha ?? 0.6); roundRect(ctx, x - w / 2 - fontPx * 0.4, y - lh / 2, w + fontPx * 0.8, lh, fontPx * 0.18); ctx.fill(); }
-    if (style.shadow) { ctx.shadowColor = 'rgba(0,0,0,.65)'; ctx.shadowBlur = fontPx * 0.18; ctx.shadowOffsetY = fontPx * 0.05; }
-    if ((style.strokeW || 0) > 0 && style.stroke) { ctx.lineJoin = 'round'; ctx.miterLimit = 2; ctx.lineWidth = fontPx * style.strokeW; ctx.strokeStyle = style.stroke; ctx.strokeText(ln, x, y); }
-    ctx.fillStyle = style.color || '#fff'; ctx.fillText(ln, x, y);
-    ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+  lay.segs.forEach((segs, i) => {
+    const y = -total / 2 + lh / 2 + i * lh; const w = lineWidth(segs);
+    if (style.box) { ctx.fillStyle = hexA(style.boxColor, style.boxAlpha ?? 0.6); roundRect(ctx, -w / 2 - fontPx * 0.4, y - lh / 2, w + fontPx * 0.8, lh, fontPx * 0.18); ctx.fill(); }
+    paintLine(ctx, segs, 0, y, style, fontPx);
   });
   ctx.restore();
   return box;
 }
-// One line per typed line: shrink the font until the widest line fits the frame (no automatic wrapping)
-function fitFont(ctx, lines, style, px, W) {
-  const tw = Math.max(1, ...lines.map(l => ctx.measureText(l).width)); if (tw <= W * LINE_FIT) return px;
-  const fp = Math.max(8, Math.floor(px * (W * LINE_FIT) / tw)); ctx.font = fontSpec(style, fp); return fp;
-}
 function drawTextOverlay(ctx, o, W, H, alpha) {
-  let px = Math.max(10, Math.round(H * (o.w || 0.06))); const st = o.style || SUB_PRESETS.outline; ctx.save(); ctx.globalAlpha = alpha;
-  ctx.font = fontSpec(st, px); ctx.textBaseline = 'middle'; const lines = textLines(o.text); px = fitFont(ctx, lines, st, px, W); const lh = px * 1.3; const tw = Math.max(...lines.map(l => ctx.measureText(l).width));
-  const pos = o.pos || 'mc'; const m = Math.round(W * 0.03); const bw = tw + px * 0.8, bh = lh * lines.length;
+  const st = { ...SUB_PRESETS.outline, ...(o.style || {}) }; ctx.save(); ctx.globalAlpha = alpha;
+  const lay = richLayout(ctx, o.text, st, Math.max(10, Math.round(H * (o.w || 0.06))), W); const px = lay.px; const lh = px * 1.3;
+  const pos = o.pos || 'mc'; const m = Math.round(W * 0.03); const bw = lay.tw + px * 0.8, bh = lh * lay.segs.length;
   let x, y;
   if (pos === 'custom' && isFinite(o.x) && isFinite(o.y)) { x = o.x * W - bw / 2; y = o.y * H - bh / 2; }
   else { x = pos[1] === 'l' ? m : pos[1] === 'r' ? W - bw - m : (W - bw) / 2; y = pos[0] === 't' ? m : pos[0] === 'b' ? H - bh - m : (H - bh) / 2; }
   if (st.box) { ctx.fillStyle = hexA(st.boxColor, st.boxAlpha ?? 0.6); roundRect(ctx, x, y, bw, bh, px * 0.18); ctx.fill(); }
-  ctx.textAlign = 'center';
-  lines.forEach((ln, i) => { const cx = x + bw / 2, cy = y + lh / 2 + i * lh; if (st.shadow) { ctx.shadowColor = 'rgba(0,0,0,.65)'; ctx.shadowBlur = px * 0.18; } if ((st.strokeW || 0) > 0 && st.stroke) { ctx.lineJoin = 'round'; ctx.lineWidth = px * st.strokeW; ctx.strokeStyle = st.stroke; ctx.strokeText(ln, cx, cy); } ctx.fillStyle = st.color || '#fff'; ctx.fillText(ln, cx, cy); ctx.shadowColor = 'transparent'; ctx.shadowBlur = 0; });
+  lay.segs.forEach((segs, i) => paintLine(ctx, segs, x + bw / 2, y + lh / 2 + i * lh, st, px));
   ctx.restore();
   return { x, y, w: bw, h: bh };
+}
+// One caption size per frame size / style / caption set, measured once and reused on every frame
+const baseCache = { sig: '', px: 0 };
+export function captionPx(ctx, captions, style, W, H) {
+  let sig = `${style.font}|${style.weight}|${style.size}|${style.emScale}|${W}x${H}|${captions.length}|`; for (const l of captions) sig += l.text.length + ',';
+  if (sig === baseCache.sig) return baseCache.px;
+  const ref = 100; ctx.save(); ctx.font = fontSpec(style, ref);
+  const px = captionBasePx(captions, style, W, H, line => ctx.measureText(stripEm(line)).width / ref); ctx.restore();
+  baseCache.sig = sig; baseCache.px = px; return px;
 }
 
 // drawSource(ctx, sx, sy, sw, sh, dx, dy, dw, dh) paints the raw frame; everything else is layered here.
 // After each draw, comp.boxes lists what was drawn on top: [{kind: 'ov', o, x, y, w, h}, {kind: 'cap', line, x, y, w, h}]
 export function makeCompositor({ W, H, crop, fx, captions, ranges, total }) {
-  let prev = null, prevCtx = null; let lineIdx = 0;
+  let prev = null, prevCtx = null; let lineIdx = 0; let capBase = 0;
   const findCaption = srcT => { if (!captions || !captions.length) return null; if (lineIdx >= captions.length || captions[lineIdx].s > srcT) lineIdx = 0; while (lineIdx < captions.length && captions[lineIdx].e <= srcT) lineIdx++; const l = captions[lineIdx]; return l && srcT >= l.s && srcT < l.e ? l : null; };
   const filter = adjustFilter(fx.adjust);
   const comp = {
@@ -68,7 +97,7 @@ export function makeCompositor({ W, H, crop, fx, captions, ranges, total }) {
         if (o.type === 'image' && o.bitmap) { const b = overlayBox(o, W, H); ctx.save(); ctx.globalAlpha = a; ctx.drawImage(o.bitmap, b.x, b.y, b.w, b.h); ctx.restore(); boxes.push({ kind: 'ov', o, ...b }); }
         else if (o.type === 'text' && o.text) boxes.push({ kind: 'ov', o, ...drawTextOverlay(ctx, o, W, H, a) });
       }
-      if (fx.subs.burn && captions) { const l = findCaption(srcT); if (l) boxes.push({ kind: 'cap', line: l, ...drawCaption(ctx, l.text, fx.subs.style, W, H, srcT - l.s) }); }
+      if (fx.subs.burn && captions) { const l = findCaption(srcT); if (l) { if (!capBase) capBase = captionPx(ctx, captions, fx.subs.style, W, H); boxes.push({ kind: 'cap', line: l, ...drawCaption(ctx, l.text, fx.subs.style, W, H, srcT - l.s, capBase) }); } }
       const fa = fadeAlpha(fx.fade, outT, total); if (fa > 0) { ctx.save(); ctx.globalAlpha = fa; ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); ctx.restore(); }
       comp.boxes = boxes;
     },
@@ -122,24 +151,25 @@ export function initDecorate(api) {
   const redraw = () => previewTick(false);
 
   // ---- subtitle style ----
-  const subEls = { preset: $('subPreset'), burn: $('subBurn'), font: $('subFont'), fontFile: $('subFontFile'), fontPick: $('btnFontPick'), size: $('subSize'), sizeVal: $('subSizeVal'), color: $('subColor'), stroke: $('subStroke'), strokeW: $('subStrokeW'), box: $('subBox'), boxColor: $('subBoxColor'), pos: $('subPos'), anim: $('subAnim'), shadow: $('subShadow'), sample: $('subSample'), note: $('subNote') };
+  const subEls = { preset: $('subPreset'), burn: $('subBurn'), font: $('subFont'), fontFile: $('subFontFile'), fontPick: $('btnFontPick'), size: $('subSize'), sizeVal: $('subSizeVal'), color: $('subColor'), stroke: $('subStroke'), strokeW: $('subStrokeW'), box: $('subBox'), boxColor: $('subBoxColor'), pos: $('subPos'), anim: $('subAnim'), shadow: $('subShadow'), sample: $('subSample'), note: $('subNote'), em1: $('subEm1'), em2: $('subEm2'), emBig: $('subEmBig') };
   subEls.preset.innerHTML = Object.entries(SUB_PRESETS).map(([k, p]) => `<option value="${k}">${p.label}</option>`).join('') + '<option value="custom" disabled>직접 꾸밈 (위에서 고른 스타일을 바꿈)</option>';
   subEls.anim.innerHTML = Object.entries(CAPTION_ANIMS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
   const fillFontSelects = () => { subEls.font.innerHTML = fontOptions(fx().subs.style.font, userFonts); ovEls.font.innerHTML = '<option value="">스타일 기본 글꼴</option>' + fontOptions(ovEls.font.value, userFonts); };
   // show each font name in its own face once the list is opened (loads only the few glyphs of the names)
   let fontPreviewed = false;
   const previewFontNames = () => { if (fontPreviewed) return; fontPreviewed = true; for (const sel of [subEls.font, ovEls.font]) for (const opt of sel.querySelectorAll('option[value]')) { if (!opt.value) continue; const f = opt.value; ensureFont(f, opt.textContent).then(() => { opt.style.fontFamily = `"${f}", sans-serif`; }); } };
-  function styleToUI() { const s = fx().subs.style; subEls.preset.value = fx().subs.preset; subEls.burn.checked = fx().subs.burn; if (![...subEls.font.options].some(o => o.value === s.font)) fillFontSelects(); subEls.font.value = s.font; subEls.size.value = Math.round(s.size * 1000); subEls.sizeVal.textContent = `${(s.size * 100).toFixed(1)}%`; subEls.color.value = s.color; subEls.stroke.value = s.stroke || '#000000'; subEls.strokeW.value = Math.round((s.strokeW || 0) * 100); subEls.box.checked = !!s.box; subEls.boxColor.value = s.boxColor || '#000000'; subEls.pos.value = customXY(s) ? 'custom' : (s.pos === 'custom' ? 'bottom' : s.pos); subEls.anim.value = s.anim || 'none'; subEls.shadow.checked = !!s.shadow; }
+  function styleToUI() { const s = fx().subs.style; subEls.preset.value = fx().subs.preset; subEls.burn.checked = fx().subs.burn; if (![...subEls.font.options].some(o => o.value === s.font)) fillFontSelects(); subEls.font.value = s.font; subEls.size.value = Math.round(s.size * 1000); subEls.sizeVal.textContent = `${(s.size * 100).toFixed(1)}%`; subEls.color.value = s.color; subEls.stroke.value = s.stroke || '#000000'; subEls.strokeW.value = Math.round((s.strokeW || 0) * 100); subEls.box.checked = !!s.box; subEls.boxColor.value = s.boxColor || '#000000'; subEls.pos.value = customXY(s) ? 'custom' : (s.pos === 'custom' ? 'bottom' : s.pos); subEls.anim.value = s.anim || 'none'; subEls.shadow.checked = !!s.shadow; if (subEls.em1) { subEls.em1.value = s.em1 || EM_DEFAULT.em1; subEls.em2.value = s.em2 || EM_DEFAULT.em2; subEls.emBig.checked = (s.emScale || 1) > 1; } }
   function uiToStyle(changed) {
     const s = fx().subs.style;
     if (changed === 'font') { s.font = subEls.font.value; const info = fontInfo(s.font); if (info) s.weight = info.w; }
     s.size = Number(subEls.size.value) / 1000; s.color = subEls.color.value; s.stroke = subEls.stroke.value; s.strokeW = Number(subEls.strokeW.value) / 100; s.box = subEls.box.checked; s.boxColor = subEls.boxColor.value; s.shadow = subEls.shadow.checked; s.anim = subEls.anim.value;
+    if (subEls.em1) { s.em1 = subEls.em1.value; s.em2 = subEls.em2.value; s.emScale = subEls.emBig.checked ? EM_DEFAULT.emScale : 1; }
     if (subEls.pos.value !== 'custom') s.pos = subEls.pos.value; else if (!customXY({ ...s, pos: 'custom' })) { s.x = 0.5; s.y = 0.85; s.pos = 'custom'; } else s.pos = 'custom';
     fx().subs.burn = subEls.burn.checked; fx().subs.preset = 'custom'; subEls.sizeVal.textContent = `${(s.size * 100).toFixed(1)}%`;
     ensureFont(s.font).then(redraw); api.autosave(); redraw();
   }
-  subEls.preset.addEventListener('change', () => { const p = SUB_PRESETS[subEls.preset.value]; if (!p) return; const old = fx().subs.style; fx().subs.preset = subEls.preset.value; fx().subs.style = { ...p, anim: p.anim || old.anim || 'none', ...(customXY(old) && p.pos !== 'center' ? { pos: 'custom', x: old.x, y: old.y } : {}) }; styleToUI(); ensureFont(p.font).then(redraw); api.autosave(); });
-  ['font', 'size', 'color', 'stroke', 'strokeW', 'box', 'boxColor', 'pos', 'anim', 'shadow', 'burn'].forEach(k => subEls[k].addEventListener('input', () => { if (k === 'burn') { fx().subs.burn = subEls.burn.checked; api.autosave(); redraw(); } else uiToStyle(k); if (k === 'burn' && subEls.burn.checked && !(captionsOf() || []).length) subEls.note.textContent = '아직 자막이 없습니다. 왼쪽 자막에서 자막을 만들거나 SRT를 불러오면 영상에 구워집니다.'; else subEls.note.textContent = ''; }));
+  subEls.preset.addEventListener('change', () => { const p = SUB_PRESETS[subEls.preset.value]; if (!p) return; const old = fx().subs.style; fx().subs.preset = subEls.preset.value; fx().subs.style = { ...p, anim: p.anim || 'none', ...(customXY(old) && p.pos !== 'center' ? { pos: 'custom', x: old.x, y: old.y } : {}) }; styleToUI(); ensureFont(p.font).then(redraw); api.autosave(); });
+  ['font', 'size', 'color', 'stroke', 'strokeW', 'box', 'boxColor', 'pos', 'anim', 'shadow', 'burn', 'em1', 'em2', 'emBig'].filter(k => subEls[k]).forEach(k => subEls[k].addEventListener('input', () => { if (k === 'burn') { fx().subs.burn = subEls.burn.checked; fx().subs.burnTouched = true; api.autosave(); redraw(); if (api.refreshAll) api.refreshAll(); } else uiToStyle(k); if (k === 'burn' && subEls.burn.checked && !(captionsOf() || []).length) subEls.note.textContent = '아직 자막이 없습니다. 왼쪽 자막에서 자막을 만들거나 SRT를 불러오면 영상에 구워집니다.'; else subEls.note.textContent = ''; }));
   for (const sel of [subEls.font]) { sel.addEventListener('pointerdown', previewFontNames); sel.addEventListener('focus', previewFontNames); }
   // the user's own font file (this session only; not stored in the project)
   subEls.fontPick.addEventListener('click', () => subEls.fontFile.click());
@@ -154,7 +184,8 @@ export function initDecorate(api) {
   });
 
   // ---- effects: zoom / fade / dissolve / color ----
-  const fxEls = { autoZoom: $('fxAutoZoom'), autoScale: $('fxAutoScale'), autoScaleVal: $('fxAutoScaleVal'), zScale: $('fxZoomScale'), zScaleVal: $('fxZoomScaleVal'), zAnchor: $('fxZoomAnchor'), zEase: $('fxZoomEase'), zAdd: $('btnZoomAdd'), zList: $('zoomList'), fadeIn: $('fxFadeIn'), fadeOut: $('fxFadeOut'), trans: $('fxTransition'), transDur: $('fxTransDur'), bright: $('fxBright'), contrast: $('fxContrast'), sat: $('fxSat'), adjVal: $('fxAdjustVal'), adjReset: $('btnAdjustReset') };
+  const fxEls = { zKind: $('fxZoomKind'), zRange: $('fxZoomRange'), autoZoom: $('fxAutoZoom'), autoScale: $('fxAutoScale'), autoScaleVal: $('fxAutoScaleVal'), zScale: $('fxZoomScale'), zScaleVal: $('fxZoomScaleVal'), zAnchor: $('fxZoomAnchor'), zEase: $('fxZoomEase'), zAdd: $('btnZoomAdd'), zList: $('zoomList'), fadeIn: $('fxFadeIn'), fadeOut: $('fxFadeOut'), trans: $('fxTransition'), transDur: $('fxTransDur'), bright: $('fxBright'), contrast: $('fxContrast'), sat: $('fxSat'), adjVal: $('fxAdjustVal'), adjReset: $('btnAdjustReset') };
+  fxEls.zKind.innerHTML = Object.entries(ZOOM_KINDS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
   fxEls.zAnchor.innerHTML = Object.entries(POS_LABELS).map(([k, v]) => `<option value="${k}"${k === 'mc' ? ' selected' : ''}>${v}</option>`).join('');
   const anchorXY = pos => ({ ax: { l: 0.2, c: 0.5, r: 0.8 }[pos[1]] ?? 0.5, ay: { t: 0.25, m: 0.5, b: 0.75 }[pos[0]] ?? 0.5 });
   const adjLabel = a => adjustActive(a) ? `밝기 ${a.brightness > 0 ? '+' : ''}${a.brightness} · 대비 ${a.contrast > 0 ? '+' : ''}${a.contrast} · 채도 ${a.saturation > 0 ? '+' : ''}${a.saturation}` : '원본 그대로';
@@ -162,7 +193,18 @@ export function initDecorate(api) {
   fxEls.autoZoom.addEventListener('change', () => { fx().autoZoom.on = fxEls.autoZoom.checked; refresh(); });
   fxEls.autoScale.addEventListener('input', () => { fx().autoZoom.scale = Number(fxEls.autoScale.value) / 100; fxEls.autoScaleVal.textContent = `${fx().autoZoom.scale.toFixed(2)}×`; api.autosave(); });
   fxEls.zScale.addEventListener('input', () => { fxEls.zScaleVal.textContent = `${(Number(fxEls.zScale.value) / 100).toFixed(2)}×`; });
-  fxEls.zAdd.addEventListener('click', () => { if (!state.duration) { toast('먼저 영상을 불러오세요'); return; } const r = curRange(); const { ax, ay } = anchorXY(fxEls.zAnchor.value); fx().zooms = fx().zooms.filter(z => z.e <= r.s || z.s >= r.e); fx().zooms.push({ s: r.s, e: r.e, scale: Number(fxEls.zScale.value) / 100, ax, ay, ease: Number(fxEls.zEase.value) }); fx().zooms.sort((a, b) => a.s - b.s); refresh(); toast(`현재 구간(${fmtClock(r.s)}–${fmtClock(r.e)})에 줌 ${(Number(fxEls.zScale.value) / 100).toFixed(2)}×`, 2200); });
+  fxEls.zAdd.addEventListener('click', () => {
+    if (!state.duration) { toast('먼저 영상을 불러오세요'); return; }
+    const seg = curRange(); const rv = fxEls.zRange.value; const kind = fxEls.zKind.value;
+    const r = rv === 'seg' ? seg : { s: state.cur, e: Math.min(state.duration, state.cur + Number(rv)) };
+    if (r.e - r.s < 0.3) { toast('영상 끝과 너무 가깝습니다'); return; }
+    const { ax, ay } = anchorXY(fxEls.zAnchor.value); if (api.pushUndo) api.pushUndo();
+    for (const old of fx().zooms) if (!(old.e <= r.s || old.s >= r.e)) old._tlDeleted = true;
+    fx().zooms = fx().zooms.filter(z => z.e <= r.s || z.s >= r.e);
+    const z = { _tlAdded: true, id: uid(), s: r.s, e: r.e, kind, scale: Number(fxEls.zScale.value) / 100, ax, ay, ease: kind === 'hold' ? Number(fxEls.zEase.value) : 0 };
+    fx().zooms.push(z); fx().zooms.sort((a, b) => a.s - b.s); refresh(); if (api.selectClip) api.selectClip({ kind: 'zoom', ref: z });
+    toast(`${ZOOM_KINDS[kind].split(' (')[0]} ${z.scale.toFixed(2)}× (${fmtClock(r.s)}–${fmtClock(r.e)}) · 타임라인 효과 줄에서 옮길 수 있습니다`, 2600);
+  });
   fxEls.fadeIn.addEventListener('input', () => { fx().fade.in = Number(fxEls.fadeIn.value) || 0; api.autosave(); });
   fxEls.fadeOut.addEventListener('input', () => { fx().fade.out = Number(fxEls.fadeOut.value) || 0; api.autosave(); });
   fxEls.trans.addEventListener('change', () => { fx().transition.type = fxEls.trans.value; api.autosave(); });
@@ -170,7 +212,7 @@ export function initDecorate(api) {
   const onAdjust = () => { const a = fx().adjust; a.brightness = Number(fxEls.bright.value); a.contrast = Number(fxEls.contrast.value); a.saturation = Number(fxEls.sat.value); fxEls.adjVal.textContent = adjLabel(a); renderLists(); api.autosave(); redraw(); };
   [fxEls.bright, fxEls.contrast, fxEls.sat].forEach(el => { el.addEventListener('input', onAdjust); el.addEventListener('dblclick', () => { el.value = 0; onAdjust(); }); });
   fxEls.adjReset.addEventListener('click', () => { fxEls.bright.value = fxEls.contrast.value = fxEls.sat.value = 0; onAdjust(); });
-  fxEls.zList.addEventListener('click', e => { const b = e.target.closest('button[data-act]'); if (!b) return; const i = Number(b.dataset.i); if (b.dataset.act === 'del') { fx().zooms.splice(i, 1); refresh(); } else if (b.dataset.act === 'seek') seek(fx().zooms[i].s + 0.01); });
+  fxEls.zList.addEventListener('click', e => { const b = e.target.closest('button[data-act]'); if (!b) return; const i = Number(b.dataset.i); if (b.dataset.act === 'del') { if (api.pushUndo) api.pushUndo(); fx().zooms.splice(i, 1); refresh(); } else if (b.dataset.act === 'seek') seek(fx().zooms[i].s + 0.01); });
 
   // ---- sound effects ----
   const sfxEls = { kind: $('sfxKind'), vol: $('sfxVol'), volVal: $('sfxVolVal'), add: $('btnSfxAdd'), test: $('btnSfxTest'), file: $('sfxFile'), pick: $('btnSfxPick'), list: $('sfxList') };
@@ -181,6 +223,38 @@ export function initDecorate(api) {
   sfxEls.pick.addEventListener('click', () => sfxEls.file.click());
   sfxEls.file.addEventListener('change', async () => { const f = sfxEls.file.files && sfxEls.file.files[0]; sfxEls.file.value = ''; if (!f) return; if (!state.duration) { toast('먼저 영상을 불러오세요'); return; } try { const c = ac(); const buf = await c.decodeAudioData(await f.arrayBuffer()); if (buf.duration > 10) { toast('효과음은 10초 이하 파일만 넣을 수 있습니다'); return; } const data = new Float32Array(buf.length); for (let ch = 0; ch < buf.numberOfChannels; ch++) { const d = buf.getChannelData(ch); for (let i = 0; i < d.length; i++) data[i] += d[i] / buf.numberOfChannels; } const s = { id: uid(), t: state.cur, kind: 'custom', volume: Number(sfxEls.vol.value) / 100, name: f.name, file: f }; customSfx.set(s.id, { data, sr: buf.sampleRate }); fx().sfx.push(s); fx().sfx.sort((a, b) => a.t - b.t); playSfx(s); refresh(); toast(`${fmtClock(state.cur)}에 "${f.name}" 추가 (프로젝트 파일에는 저장되지 않음)`, 3000); } catch { toast('이 소리 파일을 읽지 못했습니다'); } });
   sfxEls.list.addEventListener('click', e => { const b = e.target.closest('button[data-act]'); if (!b) return; const i = Number(b.dataset.i); const s = fx().sfx[i]; if (!s) return; if (b.dataset.act === 'del') { fx().sfx.splice(i, 1); customSfx.delete(s.id); refresh(); } else if (b.dataset.act === 'seek') seek(s.t); else if (b.dataset.act === 'play') playSfx(s); });
+
+  // ---- automatic editing: sound effects + zooms (+ caption emphasis) where popular channels would put them ----
+  const autoEls = { style: $('autoStyle'), density: $('autoDensity'), sfx: $('autoSfx'), zoom: $('autoZoomFx'), em: $('autoEm'), go: $('btnAutoEdit'), clear: $('btnAutoClear'), note: $('autoNote') };
+  if (autoEls.go) {
+    autoEls.style.innerHTML = Object.entries(AUTO_STYLES).map(([k, v]) => `<option value="${k}">${v.label}</option>`).join('');
+    autoEls.density.innerHTML = Object.entries(AUTO_DENSITY).map(([k, v]) => `<option value="${k}"${k === 'mid' ? ' selected' : ''}>${v.label}</option>`).join('');
+    const remembered = () => { try { return JSON.parse(localStorage.getItem('cutdiet:autoEdit') || '{}'); } catch { return {}; } };
+    const r0 = remembered(); if (r0.style && AUTO_STYLES[r0.style]) autoEls.style.value = r0.style; if (r0.density && AUTO_DENSITY[r0.density]) autoEls.density.value = r0.density;
+    for (const k of ['sfx', 'zoom', 'em']) if (typeof r0[k] === 'boolean') autoEls[k].checked = r0[k];
+    // the caption look suggests the style: 예능/게임 → fun, 브이로그/감성 → vlog
+    const guess = () => ({ variety: 'fun', game: 'fun', shorts: 'fun', round: 'vlog', clean: 'vlog' })[fx().subs.preset] || 'info';
+    if (!r0.style) autoEls.style.value = guess();
+    const save = () => { try { localStorage.setItem('cutdiet:autoEdit', JSON.stringify({ style: autoEls.style.value, density: autoEls.density.value, sfx: autoEls.sfx.checked, zoom: autoEls.zoom.checked, em: autoEls.em.checked })); } catch {} };
+    [autoEls.style, autoEls.density, autoEls.sfx, autoEls.zoom, autoEls.em].forEach(el => el.addEventListener('change', save));
+    // (in place, flagged for the undo snapshot: _tlDeleted comes back on Ctrl+Z, _tlAdded goes away)
+    const clearAuto = () => { const f = fx(); let n = 0; for (const list of [f.sfx, f.zooms]) for (let i = list.length - 1; i >= 0; i--) if (list[i].auto) { list[i]._tlDeleted = true; delete list[i]._tlAdded; list.splice(i, 1); n++; } return n; };
+    autoEls.go.addEventListener('click', () => {
+      if (!state.duration) { toast('먼저 영상을 불러오세요'); return; }
+      if (!autoEls.sfx.checked && !autoEls.zoom.checked && !autoEls.em.checked) { toast('넣을 것을 하나 이상 고르세요'); return; }
+      if (api.pushUndo) api.pushUndo();
+      let emN = 0; if (autoEls.em.checked && api.autoEmphasize) emN = api.autoEmphasize();
+      clearAuto(); const f = fx();
+      const plan = planAutoEdit({ lines: captionsOf() || [], words: api.getWords ? api.getWords() : [], segments: state.segments, duration: state.duration, style: autoEls.style.value, density: autoEls.density.value, sfx: autoEls.sfx.checked, zoom: autoEls.zoom.checked, keepSfx: f.sfx, keepZooms: f.zooms });
+      for (const x of plan.sfx) f.sfx.push({ id: uid(), ...x, name: SFX_KINDS[x.kind], _tlAdded: true });
+      for (const z of plan.zooms) f.zooms.push({ id: uid(), ease: 0, ...z, _tlAdded: true });
+      f.sfx.sort((a, b) => a.t - b.t); f.zooms.sort((a, b) => a.s - b.s);
+      const caps = (captionsOf() || []).length;
+      autoEls.note.textContent = `넣음: 효과음 ${plan.sfx.length}개 · 줌 ${plan.zooms.length}개${emN ? ` · 강조 ${emN}곳` : ''}${caps ? '' : ' · 자막을 만들면 강조 단어·목록·주제 전환에도 효과가 들어갑니다'}. 타임라인에서 옮기거나 Delete로 지우고, 마음에 안 들면 Ctrl+Z.`;
+      refresh(); toast(plan.sfx.length + plan.zooms.length ? `자동 효과: 효과음 ${plan.sfx.length} · 줌 ${plan.zooms.length}` : '넣을 만한 곳을 찾지 못했습니다 (억지로 넣지 않았습니다)', 2600);
+    });
+    autoEls.clear.addEventListener('click', () => { if (api.pushUndo) api.pushUndo(); const n = clearAuto(); refresh(); toast(n ? `자동으로 넣은 효과 ${n}개를 지웠습니다` : '자동으로 넣은 효과가 없습니다', 1800); });
+  }
 
   // ---- overlays: image / text ----
   const ovEls = { imgPick: $('btnOvImage'), imgFile: $('ovImageFile'), text: $('ovText'), textAdd: $('btnOvText'), textStyle: $('ovTextStyle'), font: $('ovFont'), pos: $('ovPos'), size: $('ovSize'), sizeVal: $('ovSizeVal'), range: $('ovRange'), fade: $('ovFade'), opacity: $('ovOpacity'), list: $('ovList') };
@@ -200,11 +274,11 @@ export function initDecorate(api) {
 
   function renderLists() {
     const f = fx();
-    fxEls.zList.innerHTML = f.zooms.map((z, i) => `<li><button class="link mono" data-act="seek" data-i="${i}">${fmtClock(z.s)}–${fmtClock(z.e)}</button> ${z.scale.toFixed(2)}× ${z.ease ? `· 부드럽게 ${z.ease}s` : ''} <button class="btn sm ghost" data-act="del" data-i="${i}" title="삭제">✕</button></li>`).join('') || '<li class="muted">구간 줌 없음</li>';
-    sfxEls.list.innerHTML = f.sfx.map((s, i) => `<li><button class="link mono" data-act="seek" data-i="${i}">${fmtClock(s.t)}</button> ${api.escapeHtml(s.name || s.kind)} · ${Math.round((s.volume ?? 0.8) * 100)}% <button class="btn sm ghost" data-act="play" data-i="${i}" title="듣기">▶</button><button class="btn sm ghost" data-act="del" data-i="${i}" title="삭제">✕</button></li>`).join('') || '<li class="muted">효과음 없음</li>';
+    fxEls.zList.innerHTML = f.zooms.map((z, i) => `<li><button class="link mono" data-act="seek" data-i="${i}">${fmtClock(z.s)}–${fmtClock(z.e)}</button> ${(ZOOM_KINDS[z.kind || 'hold'] || '').split(' (')[0]} ${z.scale.toFixed(2)}×${z.auto ? ' <span class="chip">자동</span>' : ''} <button class="btn sm ghost" data-act="del" data-i="${i}" title="삭제">✕</button></li>`).join('') || '<li class="muted">구간 줌 없음</li>';
+    sfxEls.list.innerHTML = f.sfx.map((s, i) => `<li><button class="link mono" data-act="seek" data-i="${i}">${fmtClock(s.t)}</button> ${api.escapeHtml(s.name || SFX_KINDS[s.kind] || s.kind)} · ${Math.round((s.volume ?? 0.8) * 100)}%${s.auto ? ' <span class="chip">자동</span>' : ''} <button class="btn sm ghost" data-act="play" data-i="${i}" title="듣기">▶</button><button class="btn sm ghost" data-act="del" data-i="${i}" title="삭제">✕</button></li>`).join('') || '<li class="muted">효과음 없음</li>';
     const posOpts = o => Object.entries({ ...POS_LABELS, custom: '직접 배치(끌기)' }).map(([k, v]) => `<option value="${k}"${k === o.pos ? ' selected' : ''}>${v}</option>`).join('');
     ovEls.list.innerHTML = f.overlays.map((o, i) => `<li${sel && sel.id === o.id ? ' class="on"' : ''}><button class="link mono" data-act="seek" data-i="${i}">${fmtClock(o.s)}–${fmtClock(o.e)}</button> ${o.type === 'image' ? '🖼' : 'T'} ${api.escapeHtml(o.name || '')} <select data-i="${i}" aria-label="위치">${posOpts(o)}</select> ${o.type === 'text' ? `<button class="btn sm ghost" data-act="edit" data-i="${i}" title="글자 수정 (미리보기에서 더블클릭해도 됩니다)">✎</button>` : ''}<button class="btn sm ghost" data-act="start" data-i="${i}" title="시작을 현재 위치로">시작=현재</button><button class="btn sm ghost" data-act="end" data-i="${i}" title="끝을 현재 위치로">끝=현재</button><button class="btn sm ghost" data-act="del" data-i="${i}" title="삭제">✕</button></li>`).join('') || '<li class="muted">이미지·텍스트 없음</li>';
-    $('fxSummary').textContent = fxActive(f, (captionsOf() || []).length > 0) ? `적용 중: ${[f.subs.burn ? '자막 굽기' : '', f.autoZoom.on ? '자동 줌' : '', f.zooms.length ? `구간 줌 ${f.zooms.length}` : '', f.fade.in || f.fade.out ? '페이드' : '', f.transition.type === 'dissolve' ? '디졸브' : '', adjustActive(f.adjust) ? '색 보정' : '', f.overlays.length ? `오버레이 ${f.overlays.length}` : '', f.sfx.length ? `효과음 ${f.sfx.length}` : ''].filter(Boolean).join(' · ')} · 미리보기에서 자막·텍스트·이미지를 끌어 옮길 수 있습니다` : '적용된 효과 없음. 아래에서 추가하면 미리보기와 MP4에 바로 반영됩니다.';
+    $('fxSummary').textContent = fxActive(f, (captionsOf() || []).length > 0) ? `적용 중: ${[f.subs.burn ? '자막 굽기' : '', f.autoZoom.on ? '자동 줌' : '', f.zooms.length ? `줌 ${f.zooms.length}` : '', f.fade.in || f.fade.out ? '페이드' : '', f.transition.type === 'dissolve' ? '디졸브' : '', adjustActive(f.adjust) ? '색 보정' : '', f.overlays.length ? `오버레이 ${f.overlays.length}` : '', f.sfx.length ? `효과음 ${f.sfx.length}` : ''].filter(Boolean).join(' · ')} · 미리보기에서 자막·텍스트·이미지를 끌어 옮길 수 있습니다` : '적용된 효과 없음. 아래에서 추가하면 미리보기와 MP4에 바로 반영됩니다.';
   }
 
   // ---- live preview over the <video> ----

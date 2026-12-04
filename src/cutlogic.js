@@ -17,13 +17,49 @@ export function getRuns(mask) {
   return runs;
 }
 
+// Speech level (loud end) of an envelope, for telling breaths/clicks from words
+export function speechLevel(env, threshold) {
+  const v = []; for (let i = 0; i < env.length; i += 2) if (env[i] > threshold) v.push(env[i]);
+  if (v.length < 10) return threshold + 20; v.sort((a, b) => a - b); return v[Math.floor(v.length * 0.9)];
+}
+// Per-hop threshold: the user's threshold, raised where the background noise of that part of the recording sits close to it
+// (a fan or air conditioner that starts halfway, room tone between sentences). Noise floor = the quiet end (15th percentile)
+// of 1 s blocks, smoothed over ±8 s; the threshold becomes floor + 6 dB there, at most +12 dB and never near the speech level.
+export function localThresholds(env, hop, threshold) {
+  const n = env.length; const B = Math.max(1, Math.round(1 / hop)); const nb = Math.ceil(n / B); const blk = new Float32Array(nb);
+  for (let b = 0; b < nb; b++) { const v = Array.from(env.subarray(b * B, Math.min(n, (b + 1) * B))).sort((x, y) => x - y); blk[b] = v[Math.floor(v.length * 0.15)]; }
+  const sp = speechLevel(env, threshold); const cap = Math.min(threshold + 12, sp - 10); const out = new Float32Array(n).fill(threshold);
+  if (cap <= threshold) return out;
+  for (let b = 0; b < nb; b++) {
+    let floor = Infinity; for (let k = Math.max(0, b - 8); k <= Math.min(nb - 1, b + 8); k++) floor = Math.min(floor, Math.max(blk[k], -100)); // the quietest block nearby
+    // the floor itself must stay put for a while to count as steady noise (not a single quiet word gap)
+    let med = []; for (let k = Math.max(0, b - 3); k <= Math.min(nb - 1, b + 3); k++) med.push(blk[k]); med.sort((x, y) => x - y); const steady = med[Math.floor(med.length / 2)];
+    const t = Math.min(cap, Math.max(threshold, Math.min(floor, steady) + 6));
+    out.fill(t, b * B, Math.min(n, (b + 1) * B));
+  }
+  return out;
+}
 export function detectSegments(env, hop, duration, p) {
   const n = env ? env.length : 0;
   if (!n || duration <= 0) return [{ s: 0, e: Math.max(duration, 0), keep: true }];
   const mask = new Uint8Array(n);
-  for (let i = 0; i < n; i++) mask[i] = env[i] > p.threshold ? 1 : 0;
+  const thr = p.adaptive === false ? null : localThresholds(env, hop, p.threshold);
+  for (let i = 0; i < n; i++) mask[i] = env[i] > (thr ? thr[i] : p.threshold) ? 1 : 0;
   for (const r of getRuns(mask)) if (r.v === 0 && (r.i1 - r.i0) * hop < p.minSilence) mask.fill(1, r.i0, r.i1);
   for (const r of getRuns(mask)) if (r.v === 1 && (r.i1 - r.i0) * hop < p.minKeep) mask.fill(0, r.i0, r.i1);
+  // a short sound standing alone in a pause (breath, lip smack, mouse click, chair) that is clearly quieter than speech
+  // would split a long pause into two pauses too short to cut: drop it. A short loud word ("네!") stays.
+  if (p.blip !== 0) {
+    const blip = p.blip ?? 0.4, sp = speechLevel(env, p.threshold); const runs = getRuns(mask);
+    for (let k = 0; k < runs.length; k++) {
+      const r = runs[k]; if (r.v !== 1 || (r.i1 - r.i0) * hop >= blip) continue;
+      const before = runs[k - 1], after = runs[k + 1];
+      const alone = (!before || (before.i1 - before.i0) * hop >= 0.25) && (!after || (after.i1 - after.i0) * hop >= 0.25) && (before || after);
+      if (!alone) continue;
+      let peak = -100; for (let i = r.i0; i < r.i1; i++) if (env[i] > peak) peak = env[i];
+      if (peak < sp - 10) mask.fill(0, r.i0, r.i1);
+    }
+  }
   const padN = Math.round(p.pad / hop);
   const intervals = [];
   for (const r of getRuns(mask)) {

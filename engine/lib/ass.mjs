@@ -1,7 +1,8 @@
 // ASS subtitle builder for burned-in captions and text overlays (rendered by libass via ffmpeg's subtitles filter).
 // Mirrors the browser compositor's styling: font, size as a share of frame height, outline, box, shadow, 9 positions,
 // dragged (custom) positions and the caption entrance animation.
-import { customXY, fitScale } from '../../src/fxlogic.js';
+import { customXY, fitScale, captionBasePx, EM_DEFAULT } from '../../src/fxlogic.js';
+import { parseEm, stripEm } from '../../src/emtext.js';
 
 function assColor(hex, alpha = 1) { // '#RRGGBB' + opacity -> &HAABBGGRR
   const h = String(hex || '#000000').replace('#', ''); const n = parseInt(h.length === 3 ? h.split('').map(c => c + c).join('') : h, 16) || 0;
@@ -47,12 +48,26 @@ export function captionTags(style, W, H, fit = 1) {
   else { if (c) t += `\\an5\\pos(${x},${y})`; if (style.anim === 'fade' || style.anim === 'up') t += '\\fad(250,0)'; else if (style.anim === 'pop') t += `\\fad(90,0)\\fscx${f(70)}\\fscy${f(70)}\\t(0,220,\\fscx${f(100)}\\fscy${f(100)})`; }
   return t ? `{${t}}` : '';
 }
+// Text with *emphasis* markup -> ASS text with inline color (and size) overrides; `fit` is the line's scale (1 = style size)
+export function assRich(text, style = {}, fit = 1) {
+  const st = { ...EM_DEFAULT, ...style }; const base = assColor(st.color || '#FFFFFF', 1).replace(/^&H00/, '&H');
+  const pct = v => Math.round(v * 100);
+  return parseEm(text).map(p => {
+    if (!p.em) return assText(p.t);
+    const col = assColor(p.em === 2 ? st.em2 : st.em1, 1).replace(/^&H00/, '&H'); const big = (st.emScale || 1) * fit;
+    const on = `\\1c${col}&` + (Math.abs(big - fit) > 0.001 ? `\\fscx${pct(big)}\\fscy${pct(big)}` : '');
+    const off = `\\1c${base}&` + (Math.abs(big - fit) > 0.001 ? `\\fscx${pct(fit)}\\fscy${pct(fit)}` : '');
+    return `{${on}}${assText(p.t)}{${off}}`;
+  }).join('');
+}
 export function buildASS({ W, H, style, captions = [], textOverlays = [], fontMap }) {
   const head = ['[Script Info]', 'ScriptType: v4.00+', `PlayResX: ${W}`, `PlayResY: ${H}`, 'WrapStyle: 2', 'ScaledBorderAndShadow: yes', 'YCbCr Matrix: TV.709', '',
     '[V4+ Styles]', 'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding'];
   const styles = [styleLine('Cap', style || { size: 0.055 }, W, H, { fontMap })];
   const events = []; const capPx = Math.round(H * ((style && style.size) || 0.055)); const capLayer = 2 + Math.max(0, ...textOverlays.map(o => o.layer || 0)); // captions above every text layer
-  for (const c of captions) if (c.e - c.s >= 0.05 && c.text) events.push(`Dialogue: ${capLayer},${assTime(c.s)},${assTime(c.e)},Cap,,0,0,0,,${captionTags(style, W, H, fitScale(c.text, capPx, W))}${assText(c.text)}`);
+  // one size for all captions (captionBasePx), a caption still too wide shrinks on its own
+  const basePx = captionBasePx(captions, style || {}, W, H); const baseFit = basePx / capPx;
+  for (const c of captions) if (c.e - c.s >= 0.05 && stripEm(c.text)) { const fit = baseFit * fitScale(c.text, basePx * ((style && style.emScale) || 1), W); events.push(`Dialogue: ${capLayer},${assTime(c.s)},${assTime(c.e)},Cap,,0,0,0,,${captionTags(style, W, H, fit)}${assRich(c.text, style || {}, fit)}`); }
   textOverlays.forEach((o, i) => {
     if (!(o.e - o.s >= 0.05) || !o.text) return;
     const name = `Ov${i + 1}`; const st = o.style || { size: 0.06 };
@@ -61,7 +76,7 @@ export function buildASS({ W, H, style, captions = [], textOverlays = [], fontMa
     const fadeMs = Math.round(Math.max(0, o.fade || 0) * 1000); const alpha = Math.round((1 - Math.max(0, Math.min(1, o.opacity ?? 1))) * 255).toString(16).toUpperCase().padStart(2, '0');
     const fit = fitScale(o.text, Math.round(H * (o.sizeFrac ?? 0.06)), W); const fs = fit < 1 ? `\\fscx${Math.round(fit * 100)}\\fscy${Math.round(fit * 100)}` : '';
     const tags = `{\\an${an}\\pos(${x},${y})${fs}${fadeMs ? `\\fad(${fadeMs},${fadeMs})` : ''}${alpha !== '00' ? `\\alpha&H${alpha}&` : ''}}`;
-    events.push(`Dialogue: ${1 + (o.layer || 0)},${assTime(o.s)},${assTime(o.e)},${name},,0,0,0,,${tags}${assText(o.text)}`);
+    events.push(`Dialogue: ${1 + (o.layer || 0)},${assTime(o.s)},${assTime(o.e)},${name},,0,0,0,,${tags}${assRich(o.text, st, fit)}`);
   });
   return [...head, ...styles, '', '[Events]', 'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text', ...events, ''].join('\n');
 }
